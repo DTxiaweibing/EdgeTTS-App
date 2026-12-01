@@ -1,0 +1,19 @@
+# Gradle
+build/
+.gradle/
+local.properties
+*.iml
+
+# Android
+app/build/
+app/*.iml
+
+# IDE
+.idea/
+.vscode/
+*.xml.orig
+
+# 系统
+.DS_Store
+Thumbs.db
+*.bak

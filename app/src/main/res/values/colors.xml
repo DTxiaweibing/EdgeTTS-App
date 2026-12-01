@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <!-- 主题色 -->
+    <color name="primary">#2E7D32</color>
+    <color name="primaryDark">#1B5E20</color>
+    <color name="accent">#43A047</color>
+    <color name="bgPage">#F5F7F6</color>
+    <color name="bgCard">#FFFFFF</color>
+    <color name="divider">#E3E7E4</color>
+    <color name="textMain">#1F2421</color>
+    <color name="textSub">#6B7772</color>
+    <color name="btnStart">#2E7D32</color>
+    <color name="btnStop">#B3261E</color>
+    <color name="btnNormal">#E8EDE9</color>
+    <color name="btnNormalText">#1F2421</color>
+
+</resources>

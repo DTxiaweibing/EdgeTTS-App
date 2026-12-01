@@ -52,6 +52,8 @@ public class DirectEdgeTTS {
 
     /** 上一次 synthesize 的 WordBoundary（ms 单位，段内绝对时间）。每个元素 [startMs, endMs]。 */
     public static final List<long[]> lastWordBoundaries = new ArrayList<long[]>();
+    /** 与 lastWordBoundaries 一一对应的词文本（Edge 返回的原始 word）。 */
+    public static final List<String> lastWordTexts = new ArrayList<String>();
 
     // ===== 动态音色列表 =====
     private static final String VOICE_LIST_URL =
@@ -144,6 +146,7 @@ public class DirectEdgeTTS {
                                        int connectTimeoutMs, List<String> edgeLog,
                                        int ratePercent) throws Exception {
         lastWordBoundaries.clear();
+        lastWordTexts.clear();
 
         // 1. 构造 URL + token
         String url;
@@ -206,6 +209,18 @@ public class DirectEdgeTTS {
                                         long offMs = data.getLongValue("Offset") / 10000;
                                         long durMs = data.getLongValue("Duration") / 10000;
                                         lastWordBoundaries.add(new long[]{offMs, offMs + durMs});
+                                        // Edge 的 metadata：Data.text 是个对象 {Text, Length, BoundaryType}
+                                        String word = null;
+                                        try {
+                                            Object t = data.get("text");
+                                            if (t instanceof com.alibaba.fastjson.JSONObject) {
+                                                word = ((com.alibaba.fastjson.JSONObject) t).getString("Text");
+                                            } else if (t != null) {
+                                                word = String.valueOf(t);
+                                            }
+                                            if (word == null) word = data.getString("Text");
+                                        } catch (Throwable ignored) {}
+                                        lastWordTexts.add(word != null ? word : "");
                                     }
                                 }
                             }

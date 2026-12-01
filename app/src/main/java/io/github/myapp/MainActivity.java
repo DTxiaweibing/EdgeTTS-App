@@ -154,6 +154,8 @@ public class MainActivity extends Activity {
         int startOffset;  // 在 etInput 完整文本里的起始字符位置
         /** WordBoundary 列表：每个 [startMs, endMs]，毫秒单位，段内绝对时间 */
         List<long[]> wordBoundaries = new ArrayList<long[]>();
+        /** 与 wordBoundaries 一一对应的词文本 */
+        List<String> wordTexts = new ArrayList<String>();
         Chunk(File a, String t, int offset) { audioFile = a; text = t; startOffset = offset; }
     }
 
@@ -165,7 +167,7 @@ public class MainActivity extends Activity {
     private MediaPlayer mediaPlayer;
     /** 合并后的完整 mp3（合成完立刻生成，供播放/下载共用）。 */
     private File mergedAudioFile;
-    /** 合并播放模式下的全局 WordBoundary：每个 [startMs, endMs, charOffset]，ms 是合并后绝对时间。 */
+    /** 合并播放模式下的全局 WordBoundary：[startMs, endMs, charOffsetInFullText]，ms 是合并后绝对时间。 */
     private final List<long[]> mergedWordBoundaries = new ArrayList<long[]>();
     /** 合并后完整音频的总时长（毫秒），合成完时根据各段 MP3 长度估算。 */
     private int mergedTotalDurationMs = 0;
@@ -196,22 +198,25 @@ public class MainActivity extends Activity {
                 return;
             }
 
-            // 合并播放模式：MediaPlayer 进度比例 → scrollY 比例（纯滚动，无光标）
+            // 合并播放模式：用 WordBoundary 精确定位 → 滚动 + 高亮
             if (mergedAudioFile != null && mergedAudioFile.exists()) {
                 try {
+                    // 1. 用当前播放时间找对应的词，拿到精确字符位置
+                    int charPos = findCharPosByTime(pos);
+                    // 兜底：找不到就用时间比例
+                    if (charPos < 0 && dur > 0) {
+                        charPos = (int) (etInput.getText().length() * ((float) pos / dur));
+                    }
                     android.text.Layout layout = etInput.getLayout();
-                    if (layout != null) {
-                        int totalTextHeight = layout.getHeight();
+                    if (layout != null && charPos >= 0) {
+                        // 2. 滚动：把当前词所在行滚到视口约 1/3 处
+                        int line = layout.getLineForOffset(charPos);
+                        int lineTop = layout.getLineTop(line);
                         int viewHeight = etInput.getHeight();
-                        int maxScrollY = Math.max(0, totalTextHeight - viewHeight);
-                        if (maxScrollY > 0 && pos >= 1500) {
-                            float adjustedRatio = dur > 1500
-                                ? (float)(pos - 1500) / (dur - 1500) : 0f;
-                            int targetScrollY = (int)(maxScrollY * Math.min(1f, adjustedRatio));
-                            etInput.scrollTo(0, targetScrollY);
-                        } else {
-                            etInput.scrollTo(0, 0);
-                        }
+                        int targetScrollY = Math.max(0, lineTop - viewHeight / 3);
+                        etInput.scrollTo(0, targetScrollY);
+                        // 3. 高亮当前句
+                        highlightSentenceAt(charPos);
                     }
                 } catch (Throwable ignored) {}
                 updateProgressForCurrent();
@@ -258,8 +263,92 @@ public class MainActivity extends Activity {
         }
     };
 
+    /** 上次高亮的句子起止位置，避免每帧重复设置 span。 */
+    private int lastHighlightStart = -1;
+    private int lastHighlightEnd = -1;
+
+    /**
+     * 用播放时间在全局 WordBoundary 里二分查找，返回当前词在全文的精确字符位置。
+     * 返回 -1 表示没找到（例如还没有 WordBoundary）。
+     */
+    private int findCharPosByTime(int posMs) {
+        int n = mergedWordBoundaries.size();
+        if (n == 0) return -1;
+        // 二分找最后一个 startMs <= posMs 的词
+        int lo = 0, hi = n - 1, ans = 0;
+        while (lo <= hi) {
+            int mid = (lo + hi) >>> 1;
+            if (mergedWordBoundaries.get(mid)[0] <= posMs) { ans = mid; lo = mid + 1; }
+            else hi = mid - 1;
+        }
+        return (int) mergedWordBoundaries.get(ans)[2];
+    }
+
+    /**
+     * 高亮 charPos 所在的那一句（按句末标点/换行切分）。
+     * 纯 BackgroundColorSpan 绘制，不调 setSelection，不会触发 EditText 自动滚动。
+     */
+    private void highlightSentenceAt(int charPos) {
+        try {
+            CharSequence text = etInput.getText();
+            int len = text.length();
+            if (len == 0 || charPos < 0) return;
+            int cur = Math.min(len - 1, charPos);
+
+            // 向前找句子开头
+            int start = cur;
+            while (start > 0) {
+                char c = text.charAt(start - 1);
+                if (isSentenceEnd(c)) break;
+                start--;
+            }
+            // 向后找句子结尾
+            int end = cur;
+            while (end < len) {
+                char c = text.charAt(end);
+                end++;
+                if (isSentenceEnd(c)) break;
+            }
+            if (end - start > 150) return; // 超长句不高亮
+            if (start == lastHighlightStart && end == lastHighlightEnd) return;
+
+            lastHighlightStart = start;
+            lastHighlightEnd = end;
+
+            android.text.Spannable sp = (android.text.Spannable) etInput.getText();
+            android.text.style.BackgroundColorSpan[] old = sp.getSpans(0, sp.length(),
+                android.text.style.BackgroundColorSpan.class);
+            for (android.text.style.BackgroundColorSpan s : old) sp.removeSpan(s);
+            sp.setSpan(new android.text.style.BackgroundColorSpan(0x33FFB300),
+                start, end, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        } catch (Throwable ignored) {}
+    }
+
+    /** 判断是否句末字符。 */
+    private boolean isSentenceEnd(char c) {
+        return c == '。' || c == '！' || c == '？' || c == '\n'
+            || c == '；' || c == '.' || c == '!' || c == '?'
+            || c == ';' || c == '…' || c == '”' || c == '」';
+    }
+
     private void startCursorFollow() { uiHandler.removeCallbacks(cursorUpdateRunnable); uiHandler.post(cursorUpdateRunnable); }
-    private void stopCursorFollow() { uiHandler.removeCallbacks(cursorUpdateRunnable); }
+    private void stopCursorFollow() {
+        uiHandler.removeCallbacks(cursorUpdateRunnable);
+        clearHighlight();
+    }
+
+    /** 清掉文本里的高亮 span。 */
+    private void clearHighlight() {
+        try {
+            if (!(etInput.getText() instanceof android.text.Spannable)) return;
+            android.text.Spannable sp = (android.text.Spannable) etInput.getText();
+            android.text.style.BackgroundColorSpan[] old = sp.getSpans(0, sp.length(),
+                android.text.style.BackgroundColorSpan.class);
+            for (android.text.style.BackgroundColorSpan s : old) sp.removeSpan(s);
+            lastHighlightStart = -1;
+            lastHighlightEnd = -1;
+        } catch (Throwable ignored) {}
+    }
 
     // ======================= 进度条 + 计时 =======================
     /** 当前总音频时长（所有 chunk 之和），毫秒。 */
@@ -1255,6 +1344,16 @@ public class MainActivity extends Activity {
 
 							Chunk c = new Chunk(out, pieces.get(i), offsets.get(i));
 							c.wordBoundaries.addAll(DirectEdgeTTS.lastWordBoundaries);  // 拷 WordBoundary
+							c.wordTexts.addAll(DirectEdgeTTS.lastWordTexts);           // 拷词文本
+							if (now == 1) {
+								// 首段打样：看看词文本到底抓到了没
+								StringBuilder sb = new StringBuilder();
+								for (int k = 0; k < Math.min(5, c.wordTexts.size()); k++) {
+									if (k > 0) sb.append(" | ");
+									sb.append("'").append(c.wordTexts.get(k)).append("'");
+								}
+								log("INFO", "词文本样例(" + c.wordTexts.size() + "个): " + sb);
+							}
 							chunks.add(c);
 							log("INFO", "段 " + now + "/" + total + " 完成, size=" + out.length()
                                 + ", WordBoundaries=" + c.wordBoundaries.size());
@@ -1269,11 +1368,15 @@ public class MainActivity extends Activity {
 								fos.close();
 								log("INFO", "已合并为临时文件: " + mergedAudioFile.getName() + " (" + mergedAudioFile.length() + " 字节)");
 
-								// 重算全局 WordBoundary（各段偏移累加）+ 每段真实时长
+								// 重算全局 WordBoundary（时间累加 + 精确字符位置）
 								mergedWordBoundaries.clear();
 								int cumulativeMs = 0;
+								// 全文游标：记录当前搜到全文的哪个位置，保证词按顺序对位
+								int textCursor = 0;
+								String fullTextForMap = etInput.getText().toString();
+
 								for (Chunk c : chunks) {
-									// 用 MediaPlayer 读每段 mp3 的真实时长（比 WordBoundary 估算准）
+									// 用 MediaPlayer 读每段 mp3 的真实时长
 									int chunkMs = 0;
 									try {
 										android.media.MediaPlayer tmp = android.media.MediaPlayer.create(MainActivity.this, android.net.Uri.fromFile(c.audioFile));
@@ -1283,26 +1386,61 @@ public class MainActivity extends Activity {
 										}
 									} catch (Throwable ignored) {}
 									if (chunkMs <= 0) {
-										// fallback：用 WordBoundary 估算
 										if (c.wordBoundaries != null && !c.wordBoundaries.isEmpty()) {
 											chunkMs = (int) c.wordBoundaries.get(c.wordBoundaries.size() - 1)[1];
 										} else {
 											chunkMs = (int) (c.audioFile.length() * 8 / 16);
 										}
 									}
+
 									if (c.wordBoundaries != null && !c.wordBoundaries.isEmpty()) {
-										for (long[] wb : c.wordBoundaries) {
+										for (int wi = 0; wi < c.wordBoundaries.size(); wi++) {
+											long[] wb = c.wordBoundaries.get(wi);
+											// 用词文本在全文里顺序查找，拿到精确字符位置
+											int charPos = textCursor;
+											if (c.wordTexts != null && wi < c.wordTexts.size()) {
+												String w = c.wordTexts.get(wi);
+												if (w != null && w.length() > 0) {
+													int found = fullTextForMap.indexOf(w, textCursor);
+													if (found >= 0) {
+														charPos = found;
+														textCursor = found + w.length();
+													} else {
+														charPos = textCursor;
+													}
+												}
+											}
 											mergedWordBoundaries.add(new long[]{
 												wb[0] + cumulativeMs,
 												wb[1] + cumulativeMs,
+												charPos
 											});
 										}
 									}
 									cumulativeMs += chunkMs;
 								}
 								mergedTotalDurationMs = cumulativeMs;
+
+								// 兜底：如果词文本没对上（字符位置全是 0 或大量重复），改用时间比例均匀分配
+								int fullLen = fullTextForMap.length();
+								boolean aligned = false;
+								if (!mergedWordBoundaries.isEmpty() && fullLen > 0) {
+									// 检查最后一个词的字符位置是否合理（接近全文末尾）
+									long lastChar = mergedWordBoundaries.get(mergedWordBoundaries.size() - 1)[2];
+									aligned = lastChar > fullLen * 0.5;
+								}
+								if (!aligned && !mergedWordBoundaries.isEmpty() && fullLen > 0) {
+									// 用时间比例均分全文
+									int n = mergedWordBoundaries.size();
+									for (int i = 0; i < n; i++) {
+										mergedWordBoundaries.get(i)[2] = (long) fullLen * i / n;
+									}
+									log("WARN", "词文本对位失败，改用时间比例均分的字符位置");
+								}
+
 								log("INFO", "全局 WordBoundary=" + mergedWordBoundaries.size()
-									+ "  真实总时长=" + mergedTotalDurationMs + "ms");
+									+ "（含字符定位" + (aligned ? "精确" : "比例") + "）真实总时长="
+									+ mergedTotalDurationMs + "ms 全文=" + fullLen + "字");
 							} catch (Throwable mergeErr) {
 								log("WARN", "合并失败: " + mergeErr.getMessage());
 								mergedAudioFile = null;

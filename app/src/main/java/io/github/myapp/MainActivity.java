@@ -36,6 +36,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.ByteBuffer;
@@ -162,6 +163,12 @@ public class MainActivity extends Activity {
     private final List<Chunk> chunks = new ArrayList<Chunk>();
     private int currentPlayIndex = 0;
     private MediaPlayer mediaPlayer;
+    /** 合并后的完整 mp3（合成完立刻生成，供播放/下载共用）。 */
+    private File mergedAudioFile;
+    /** 合并播放模式下的全局 WordBoundary：每个 [startMs, endMs, charOffset]，ms 是合并后绝对时间。 */
+    private final List<long[]> mergedWordBoundaries = new ArrayList<long[]>();
+    /** 合并后完整音频的总时长（毫秒），合成完时根据各段 MP3 长度估算。 */
+    private int mergedTotalDurationMs = 0;
     private boolean userStopped = false;
     private volatile Thread workerThread;
 
@@ -189,7 +196,30 @@ public class MainActivity extends Activity {
                 return;
             }
 
-            // 朗读模式：需要合法的 chunk
+            // 合并播放模式：MediaPlayer 进度比例 → scrollY 比例（纯滚动，无光标）
+            if (mergedAudioFile != null && mergedAudioFile.exists()) {
+                try {
+                    android.text.Layout layout = etInput.getLayout();
+                    if (layout != null) {
+                        int totalTextHeight = layout.getHeight();
+                        int viewHeight = etInput.getHeight();
+                        int maxScrollY = Math.max(0, totalTextHeight - viewHeight);
+                        if (maxScrollY > 0 && pos >= 1500) {
+                            float adjustedRatio = dur > 1500
+                                ? (float)(pos - 1500) / (dur - 1500) : 0f;
+                            int targetScrollY = (int)(maxScrollY * Math.min(1f, adjustedRatio));
+                            etInput.scrollTo(0, targetScrollY);
+                        } else {
+                            etInput.scrollTo(0, 0);
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                updateProgressForCurrent();
+                uiHandler.postDelayed(this, 120);
+                return;
+            }
+
+            // fallback：逐段播放模式（老逻辑）
             if (chunks.isEmpty() || currentPlayIndex < 0 || currentPlayIndex >= chunks.size()) {
                 updateProgressForCurrent();
                 uiHandler.postDelayed(this, 120);
@@ -1231,14 +1261,62 @@ public class MainActivity extends Activity {
 						}
 
 						if (!userStopped && !chunks.isEmpty()) {
+							// 合成完立刻合并成一个临时 mp3，供播放/下载共用
+							try {
+								mergedAudioFile = new File(getCacheDir(), "edge_merged_" + System.currentTimeMillis() + ".mp3");
+								FileOutputStream fos = new FileOutputStream(mergedAudioFile);
+								fos.write(collectChunkBytes());
+								fos.close();
+								log("INFO", "已合并为临时文件: " + mergedAudioFile.getName() + " (" + mergedAudioFile.length() + " 字节)");
+
+								// 重算全局 WordBoundary（各段偏移累加）+ 每段真实时长
+								mergedWordBoundaries.clear();
+								int cumulativeMs = 0;
+								for (Chunk c : chunks) {
+									// 用 MediaPlayer 读每段 mp3 的真实时长（比 WordBoundary 估算准）
+									int chunkMs = 0;
+									try {
+										android.media.MediaPlayer tmp = android.media.MediaPlayer.create(MainActivity.this, android.net.Uri.fromFile(c.audioFile));
+										if (tmp != null) {
+											chunkMs = tmp.getDuration();
+											tmp.release();
+										}
+									} catch (Throwable ignored) {}
+									if (chunkMs <= 0) {
+										// fallback：用 WordBoundary 估算
+										if (c.wordBoundaries != null && !c.wordBoundaries.isEmpty()) {
+											chunkMs = (int) c.wordBoundaries.get(c.wordBoundaries.size() - 1)[1];
+										} else {
+											chunkMs = (int) (c.audioFile.length() * 8 / 16);
+										}
+									}
+									if (c.wordBoundaries != null && !c.wordBoundaries.isEmpty()) {
+										for (long[] wb : c.wordBoundaries) {
+											mergedWordBoundaries.add(new long[]{
+												wb[0] + cumulativeMs,
+												wb[1] + cumulativeMs,
+											});
+										}
+									}
+									cumulativeMs += chunkMs;
+								}
+								mergedTotalDurationMs = cumulativeMs;
+								log("INFO", "全局 WordBoundary=" + mergedWordBoundaries.size()
+									+ "  真实总时长=" + mergedTotalDurationMs + "ms");
+							} catch (Throwable mergeErr) {
+								log("WARN", "合并失败: " + mergeErr.getMessage());
+								mergedAudioFile = null;
+								mergedWordBoundaries.clear();
+								mergedTotalDurationMs = 0;
+							}
+							final File merged = mergedAudioFile;
 							runOnUiThread(new Runnable() {
 									@Override public void run() {
 										currentAction = StopReason.NONE;
 										tvStatus.setText("生成完成 ✓  共 " + chunks.size() + " 段  —  点「朗读」或「下载」");
-										updateUiState(false);  // 激活下载 / 朗读按钮
+										updateUiState(false);
 									}
 								});
-							// 不再自动播放
 						} else {
 							runOnUiThread(new Runnable() {
 									@Override public void run() {
@@ -1480,10 +1558,70 @@ public class MainActivity extends Activity {
 
     private void replay() {
         if (chunks.isEmpty()) { Toast.makeText(this, "没有可播放的音频", Toast.LENGTH_SHORT).show(); return; }
-        currentPlayIndex = 0;
-        prevPlayedMs = 0;
         userStopped = false;
-        sequentialPlay();
+        if (mergedAudioFile != null && mergedAudioFile.exists()) {
+            // 有合并好的完整文件 → 直接播，无间隔
+            playMerged(mergedAudioFile);
+        } else {
+            // fallback：逐段播
+            currentPlayIndex = 0;
+            prevPlayedMs = 0;
+            sequentialPlay();
+        }
+    }
+
+    /** 播放合并好的完整 mp3（单文件，无间隔）。 */
+    private void playMerged(File file) {
+        currentAction = StopReason.PLAYING;
+        updateUiState(true);
+        try {
+            if (mediaPlayer != null) { try { mediaPlayer.release(); } catch (Exception ignored) {} mediaPlayer = null; }
+            mediaPlayer = new MediaPlayer();
+            mediaPlayer.setDataSource(file.getAbsolutePath());
+            mediaPlayer.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+                    @Override public void onPrepared(MediaPlayer mp) {
+                        if (userStopped) return;
+                        mp.start();
+                        tvStatus.setText("朗读中");
+                        startProgress((int) mp.getDuration(), 0);
+                        startCursorFollow();
+                    }
+                });
+            mediaPlayer.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+                    @Override public void onCompletion(MediaPlayer mp) {
+                        stopCursorFollow();
+                        if (userStopped) return;
+                        currentAction = StopReason.NONE;
+                        runOnUiThread(new Runnable() {
+                                @Override public void run() {
+                                    tvStatus.setText("全部朗读完成 ✓");
+                                    hideProgress();
+                                    updateUiState(false);
+                                }
+                            });
+                    }
+                });
+            mediaPlayer.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+                    @Override public boolean onError(MediaPlayer mp, int what, int extra) {
+                        stopCursorFollow();
+                        userStopped = true;
+                        currentAction = StopReason.NONE;
+                        runOnUiThread(new Runnable() {
+                                @Override public void run() {
+                                    tvStatus.setText("播放错误，已停止");
+                                    hideProgress();
+                                    updateUiState(false);
+                                }
+                            });
+                        return true;
+                    }
+                });
+            mediaPlayer.prepareAsync();
+        } catch (Throwable t) {
+            logError("playMerged", t);
+            tvStatus.setText("播放失败：" + t.getMessage());
+            updateUiState(false);
+        }
     }
 
     /** 当前正在进行的动作 —— 用来在 stopAll 里决定状态提示 */
@@ -1583,10 +1721,21 @@ public class MainActivity extends Activity {
 					try {
 						// 合并所有段，存一个完整 mp3，文件名 = 导入的 txt 名（或时间戳）
 						String fileRel = "EdgeTTS/" + baseName + ".mp3";
-						String fileAbs = saveBytesToDownload(
-                            fileRel,
-                            collectChunkBytes(),
-                            "audio/mpeg");
+						byte[] data;
+						if (mergedAudioFile != null && mergedAudioFile.exists()) {
+							// 合成时已经合并过了，直接读临时文件
+							FileInputStream fis = new FileInputStream(mergedAudioFile);
+							ByteArrayOutputStream baos = new ByteArrayOutputStream();
+							byte[] buf = new byte[65536];
+							int n;
+							while ((n = fis.read(buf)) > 0) baos.write(buf, 0, n);
+							fis.close();
+							data = baos.toByteArray();
+						} else {
+							// fallback：重新合并
+							data = collectChunkBytes();
+						}
+						String fileAbs = saveBytesToDownload(fileRel, data, "audio/mpeg");
 						log("INFO", "已保存：" + fileAbs + " （" + chunks.size() + " 段合并）");
 
 						runOnUiThread(new Runnable() {

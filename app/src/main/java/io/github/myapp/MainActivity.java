@@ -163,6 +163,8 @@ public class MainActivity extends Activity {
     enum StopReason { NONE, SYNTHESIZING, PLAYING, PREVIEW }
 
     private final List<Chunk> chunks = new ArrayList<Chunk>();
+    /** 合成失败的段号（1-based），完成后提示用户。 */
+    private final List<Integer> failedSegments = new ArrayList<Integer>();
     private int currentPlayIndex = 0;
     private MediaPlayer mediaPlayer;
     /** 合并后的完整 mp3（合成完立刻生成，供播放/下载共用）。 */
@@ -399,6 +401,18 @@ public class MainActivity extends Activity {
 					}
 				});
         } catch (Throwable ignored) {}
+    }
+
+    /** 把失败段号拼成 "3,7,12" 这样的字符串，最多列 10 个。 */
+    private String buildFailedList() {
+        StringBuilder sb = new StringBuilder();
+        int n = Math.min(failedSegments.size(), 10);
+        for (int i = 0; i < n; i++) {
+            if (i > 0) sb.append(",");
+            sb.append(failedSegments.get(i));
+        }
+        if (failedSegments.size() > 10) sb.append("…");
+        return sb.toString();
     }
 
     private static String formatTime(int ms) {
@@ -1281,6 +1295,7 @@ public class MainActivity extends Activity {
 					// 清旧 chunk
 					for (Chunk c : chunks) { try { c.audioFile.delete(); } catch (Exception ignored) {} }
 					chunks.clear();
+					failedSegments.clear();
 					currentPlayIndex = 0;
 					prevPlayedMs = 0;
 					userStopped = false;
@@ -1319,8 +1334,42 @@ public class MainActivity extends Activity {
 									@Override public void run() { tvStatus.setText("正在转换...  " + now + "/" + total); }
 								});
 
-							DirectEdgeTTS.synthesize(voice, pieces.get(i), out, 20000, edgeLog, finalRate);
+							// 单段合成：失败不中断整体，最多试 2 轮（每轮内部自带 3 次重试），仍失败则跳过该段
+							boolean segOk = false;
+							String segErr = null;
+							for (int round = 1; round <= 2 && !segOk; round++) {
+								if (userStopped) break;
+								try {
+									DirectEdgeTTS.synthesize(voice, pieces.get(i), out, 20000, edgeLog, finalRate);
+									segOk = true;
+								} catch (Throwable segEx) {
+									segErr = segEx.getMessage();
+									log("WARN", "段 " + now + "/" + total + " 第 " + round + " 轮失败：" + segErr);
+									if (round < 2) {
+										// 换个连接再试：清对时缓存，稍等
+										io.github.whitemagic2014.tts.EdgeTtsClock.resetSync();
+										try { Thread.sleep(1500); } catch (InterruptedException ie) {
+											Thread.currentThread().interrupt();
+											break;
+										}
+									}
+								}
+							}
 							for (; edgeLogged < edgeLog.size(); edgeLogged++) log("EDGE", edgeLog.get(edgeLogged));
+
+							if (!segOk) {
+								// 该段彻底失败 → 跳过，继续后面的段（不白费前面已完成的）
+								failedSegments.add(now);
+								log("WARN", "段 " + now + "/" + total + " 放弃（" + segErr + "），继续后面的段");
+								try { out.delete(); } catch (Exception ignored) {}
+								runOnUiThread(new Runnable() {
+										@Override public void run() {
+											tvStatus.setText("生成 " + (now) + "/" + total
+												+ "  第 " + now + " 段失败，已跳过");
+										}
+									});
+								continue;
+							}
 
 							// 第一段就是静音/空音频 → 该音色读不了这段文字，立即停止，不白转后面所有段
 							if (i == 0 && !audioHasSound(out)) {
@@ -1448,10 +1497,20 @@ public class MainActivity extends Activity {
 								mergedTotalDurationMs = 0;
 							}
 							final File merged = mergedAudioFile;
+							final int failedCount = failedSegments.size();
+							final String failedList = buildFailedList();
 							runOnUiThread(new Runnable() {
 									@Override public void run() {
 										currentAction = StopReason.NONE;
-										tvStatus.setText("生成完成 ✓  共 " + chunks.size() + " 段  —  点「朗读」或「下载」");
+										if (failedCount > 0) {
+											tvStatus.setText("生成完成 ✓  " + chunks.size() + " 段（"
+												+ failedCount + " 段失败已跳过）");
+											Toast.makeText(MainActivity.this,
+												"有 " + failedCount + " 段生成失败，已跳过：第 " + failedList + " 段",
+												Toast.LENGTH_LONG).show();
+										} else {
+											tvStatus.setText("生成完成 ✓  共 " + chunks.size() + " 段  —  点「朗读」或「下载」");
+										}
 										updateUiState(false);
 									}
 								});

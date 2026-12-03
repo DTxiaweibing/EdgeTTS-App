@@ -1294,40 +1294,99 @@ public class MainActivity extends Activity {
         return md5;
     }
 
+    /** 正在检查删除目标时，禁止再次点击删除按钮。 */
+    private volatile boolean checkingDelete = false;
+
     /**
      * 弹出「删除这个音频」确认框，确认后删 mp3 + 同名 .ttsmap。
      */
     private void confirmDeleteAudio(final AudioEntry e, final Runnable onDeleted) {
+        // 防重复点击：如果正在检查，直接忽略
+        if (checkingDelete) {
+            log("INFO", "删除检查进行中，忽略重复点击");
+            return;
+        }
+        checkingDelete = true;
+
         // 先检查三样东西各在不在，再弹窗告诉用户「到底能删什么」。
         //   ① 本地 mp3
         //   ② 本地 .ttsmap
-        //   ③ 云端记录
+        //   ③ 云端记录（仅供参考，本地无文件时不独立删除云端记录）
         final String mp = (e.file != null) ? e.file.getAbsolutePath() : guessRealPath(e.name);
 
-        // 本地两项可以立刻判断；云端要联网，放后台查
+        // 本地两项可以立刻判断
         final boolean mp3Exists = (mp != null) && new File(mp).exists();
         final File mapFile = (mp != null) ? new File(mapPathFor(mp)) : null;
         final boolean mapExists = (mapFile != null) && mapFile.exists();
         final long mapSize = mapExists ? mapFile.length() : 0;
 
+        // 启动检查动画，避免用户以为卡住了
+        startDeleteCheckAnimation();
         tvStatus.setText("正在检查文件…");
 
         new Thread(new Runnable() {
             @Override public void run() {
-                // 指纹要趁文件还在的时候算
-                final String md5 = mp3Exists ? audioMd5Of(mp) : null;
-                final boolean cloudExists = (md5 != null)
-                    && MapCloud.exists(MainActivity.this, md5);
+                try {
+                    // 只有本地文件还在时才去查云端；本地都没了，不独立删云端
+                    final boolean anyLocal = mp3Exists || mapExists;
+                    final String md5 = anyLocal ? audioMd5Of(mp) : null;
+                    final boolean cloudExists = (md5 != null)
+                        && MapCloud.exists(MainActivity.this, md5);
 
-                runOnUiThread(new Runnable() {
-                    @Override public void run() {
-                        tvStatus.setText("");
-                        showDeleteCheckDialog(e, onDeleted, mp,
-                            mp3Exists, mapExists, mapSize, md5, cloudExists);
-                    }
-                });
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            checkingDelete = false;
+                            stopDeleteCheckAnimation();
+                            tvStatus.setText("");
+                            showDeleteCheckDialog(e, onDeleted, mp,
+                                mp3Exists, mapExists, mapSize, md5, cloudExists);
+                        }
+                    });
+                } catch (Throwable t) {
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            checkingDelete = false;
+                            stopDeleteCheckAnimation();
+                            tvStatus.setText("");
+                            Toast.makeText(MainActivity.this,
+                                "检查失败：" + t.getMessage(), Toast.LENGTH_SHORT).show();
+                        }
+                    });
+                }
             }
         }, "tts-del-check").start();
+    }
+
+    /** 启动删除检查动画：进度条转动 + 省略号闪烁。 */
+    private void startDeleteCheckAnimation() {
+        stopDeleteCheckAnimation();
+        try {
+            progressBar.setVisibility(View.VISIBLE);
+            progressBar.setIndeterminate(true);
+            tvTime.setVisibility(View.VISIBLE);
+            tvTime.setText("检查中");
+        } catch (Throwable ignored) {}
+
+        animRunnable = new Runnable() {
+            int step = 0;
+            @Override public void run() {
+                if (!checkingDelete) { stopDeleteCheckAnimation(); return; }
+                step = (step + 1) % ANIM_DOTS.length;
+                String dots = ANIM_DOTS[step];
+                tvTime.setText("检查中" + dots);
+                animHandler.postDelayed(this, 400);
+            }
+        };
+        animHandler.post(animRunnable);
+    }
+
+    /** 停止删除检查动画。 */
+    private void stopDeleteCheckAnimation() {
+        try {
+            progressBar.setIndeterminate(false);
+            progressBar.setVisibility(View.GONE);
+            tvTime.setVisibility(View.GONE);
+        } catch (Throwable ignored) {}
     }
 
     /** 显示「检查结果 + 确认删除」弹窗。 */
@@ -1355,15 +1414,17 @@ public class MainActivity extends Activity {
         if (!cloudExists) sb.append("（已不存在）");
         sb.append("\n");
 
-        boolean canDelete = mp3Exists || mapExists || cloudExists;
-        if (!canDelete) {
-            sb.append("\n没有可删除的文件，可能已经被清理过了。");
+        // 只有本地文件（mp3 或 .ttsmap）才允许删除；云端记录只做参考显示
+        boolean canDeleteLocal = mp3Exists || mapExists;
+        if (!canDeleteLocal) {
+            sb.append("\n本地文件已不存在，没有可删除的内容。");
+            sb.append("\n（云端记录仅供查看，本地无文件时不会独立删除云端记录。）");
         } else {
-            sb.append("\n以上打勾的项目会被删除，此操作不可恢复。");
+            sb.append("\n以上打勾的本地项目会被删除，连同云端记录一并清理，此操作不可恢复。");
         }
 
-        if (!canDelete) {
-            // 什么都没得删，就别给「删除」按钮了，避免误导
+        if (!canDeleteLocal) {
+            // 本地都没了，不给「删除」按钮，避免误导
             showConfirmDialog("没有可删除的内容", sb.toString(),
                 "知道了", null);
             return;
@@ -1376,30 +1437,7 @@ public class MainActivity extends Activity {
             "删除",
             new Runnable() {
                 @Override public void run() {
-                    if (!mp3ExistsFlag(mpPath)) {
-                        // 没有本地文件，只清云端
-                        log("INFO", "本地已无文件，只清理云端记录");
-                        if (md5 != null) {
-                            new Thread(new Runnable() {
-                                @Override public void run() {
-                                    MapCloud.delete(MainActivity.this, md5, true);
-                                    runOnUiThread(new Runnable() {
-                                        @Override public void run() {
-                                            Toast.makeText(MainActivity.this,
-                                                "云端记录已清理", Toast.LENGTH_SHORT).show();
-                                            if (onDeleted != null) onDeleted.run();
-                                        }
-                                    });
-                                }
-                            }, "tts-cloud-delete").start();
-                        } else {
-                            Toast.makeText(MainActivity.this,
-                                "没有可删除的内容", Toast.LENGTH_SHORT).show();
-                        }
-                        return;
-                    }
-
-                    // 有待删的本地文件 → 走正常删除流程
+                    // 有待删的本地文件 → 走正常删除流程（里面会顺带删除云端记录）
                     deleteAudioEntry(e, new String[] { null }, new Runnable() {
                         @Override public void run() {
                             String p = (e.file != null)
@@ -1417,12 +1455,6 @@ public class MainActivity extends Activity {
                     });
                 }
             });
-    }
-
-    /** 判断本地音频是否还在（用于区分「只清云端」和「正常删文件」）。 */
-    private boolean mp3ExistsFlag(String mpPath) {
-        if (mpPath == null) return false;
-        try { return new File(mpPath).exists(); } catch (Throwable t) { return false; }
     }
 
     /** 实际执行删除：mp3 优先走 MediaStore，再删同目录的 .ttsmap。 */

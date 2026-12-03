@@ -147,6 +147,10 @@ public class MainActivity extends Activity {
     private static final int REQUEST_OPEN_DOCUMENT  = 1002;
     private static final int REQUEST_STORAGE_PERM  = 2001;
     private static final int REQUEST_AUDIO_PERM    = 2002;
+    private static final int REQUEST_DELETE_AUDIO   = 2003;
+
+    /** 等待系统删除确认的条目（MediaStore 会弹系统确认框）。 */
+    private AudioEntry pendingDeleteEntry = null;
 
     private static final int MAX_CHUNK_SIZE = 500;
 
@@ -1344,18 +1348,31 @@ public class MainActivity extends Activity {
 
     /** 实际执行删除：mp3 优先走 MediaStore，再删同目录的 .ttsmap。 */
     private void deleteAudioEntry(AudioEntry e, String[] errOut) {
-        boolean mp3Deleted = false;
-
-        // 1. 删除 mp3
-        if (e.deleteUri != null) {
+        // Android 11+ 分区存储：App 只能直删自己创建的文件。
+        // 其它文件必须走 MediaStore.createDeleteRequest() 让系统弹框确认。
+        if (Build.VERSION.SDK_INT >= 30 && e.deleteUri != null) {
+            // 先试直删，被拒就转系统请求
             try {
                 int n = getContentResolver().delete(e.deleteUri, null, null);
-                if (n > 0) mp3Deleted = true;
+                if (n > 0) {
+                    log("INFO", "直删成功：" + e.name);
+                    deleteAuxFiles(e);
+                    log("INFO", "音频已删除：" + e.name);
+                    return;
+                }
+            } catch (SecurityException se) {
+                log("INFO", "直删被拒，转系统删除请求");
             } catch (Throwable t) {
-                log("WARN", "MediaStore 删除失败: " + t.getMessage());
+                log("WARN", "直删异常: " + t.getMessage());
             }
+            requestSystemDelete(e);
+            if (errOut != null) errOut[0] = null;   // 交给系统回调，不算失败
+            return;
         }
-        if (!mp3Deleted && e.file != null && e.file.exists()) {
+
+        // Android 10- 或没有 URI：走 File 直接删
+        boolean mp3Deleted = false;
+        if (e.file != null && e.file.exists()) {
             try { mp3Deleted = e.file.delete(); } catch (Throwable t) {
                 log("WARN", "文件删除失败: " + t.getMessage());
             }
@@ -1364,34 +1381,80 @@ public class MainActivity extends Activity {
             if (errOut != null) errOut[0] = "无法删除（可能没有权限）";
             return;
         }
+        deleteAuxFiles(e);
+        log("INFO", "音频已删除：" + e.name);
+    }
 
-        // 2. 删除同名映射表
+    /**
+     * 发起系统删除请求（Android 11+）。
+     * 系统会弹一个「允许删除？」对话框，用户同意后 onActivityResult 回调。
+     */
+    private void requestSystemDelete(final AudioEntry e) {
+        pendingDeleteEntry = e;
+        if (Build.VERSION.SDK_INT < 30) {
+            // Android 10 及以下没有 createDeleteRequest，退回旧方式
+            log("WARN", "系统版本太低，无法走删除请求");
+            Toast.makeText(this, "无法删除（可能没有权限）", Toast.LENGTH_LONG).show();
+            pendingDeleteEntry = null;
+            return;
+        }
+        try {
+            java.util.List<android.net.Uri> uris = new java.util.ArrayList<android.net.Uri>();
+            if (e.deleteUri != null) uris.add(e.deleteUri);
+            if (uris.isEmpty()) {
+                Toast.makeText(this, "无法定位文件", Toast.LENGTH_SHORT).show();
+                pendingDeleteEntry = null;
+                return;
+            }
+            android.app.PendingIntent pi = android.provider.MediaStore.createDeleteRequest(
+                getContentResolver(), uris);
+            startIntentSenderForResult(pi.getIntentSender(),
+                REQUEST_DELETE_AUDIO, null, 0, 0, 0);
+            log("INFO", "已发起系统删除请求：" + e.name);
+        } catch (Throwable t) {
+            log("WARN", "发起删除请求失败: " + t.getMessage());
+            Toast.makeText(this, "删除失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
+            pendingDeleteEntry = null;
+        }
+    }
+
+    /** 系统删除回调：删成功了继续清 .ttsmap 和云端。 */
+    private void handleSystemDeleteResult(int requestCode, int resultCode) {
+        final AudioEntry e = pendingDeleteEntry;
+        pendingDeleteEntry = null;
+        if (e == null) return;
+
+        if (resultCode != RESULT_OK) {
+            log("INFO", "用户取消了删除：" + e.name);
+            return;
+        }
+        log("INFO", "系统已允许删除：" + e.name);
+
+        // 文件已被系统删除，继续清理配套文件
+        deleteAuxFiles(e);
+        Toast.makeText(this, "已删除 " + e.name, Toast.LENGTH_SHORT).show();
+
+        // 刷新音频库
+        showAudioLibraryNow();
+    }
+
+    /** 删除 mp3 配套的 .ttsmap 和云端记录（mp3 本体已删）。 */
+    private void deleteAuxFiles(AudioEntry e) {
         String mp = e.absPath();
         if (mp == null && e.file != null) mp = e.file.getAbsolutePath();
+
+        // 删映射表
         if (mp != null) {
             File mf = new File(mapPathFor(mp));
-            if (mf.exists()) {
-                boolean ok = false;
-                try { ok = mf.delete(); } catch (Throwable ignored) {}
-                if (!ok) {
-                    // MediaStore 路径优先，失败再试 Files 表
-                    ok = deleteViaMediaStoreFiles(mf);
-                }
-                log(ok ? "INFO" : "WARN",
-                    (ok ? "映射表已删除：" : "映射表删除失败：") + mf.getAbsolutePath());
-            }
+            boolean ok = false;
+            try { ok = mf.exists() && mf.delete(); } catch (Throwable ignored) {}
+            if (!ok) ok = deleteViaMediaStoreFiles(mf);
+            log(ok ? "INFO" : "WARN",
+                (ok ? "映射表已删除：" : "映射表未能删除（可能不存在）：") + mf.getAbsolutePath());
         }
 
-        // 3. 如果删的正是当前加载的那个音频，清掉内存里的引用
-        try {
-            String cur = (mergedAudioFile != null) ? mergedAudioFile.getAbsolutePath() : null;
-            if (cur != null && cur.contains("loaded_audio_work")) {
-                log("INFO", "删除的是当前已加载音频的源文件，播放缓冲不受影响");
-            }
-        } catch (Throwable ignored) {}
-
-        // 4. 同步删掉云端的映射表
-        final String md5 = audioMd5Of(mp != null ? mp : (e.file != null ? e.file.getAbsolutePath() : null));
+        // 删云端
+        final String md5 = (mp != null) ? audioMd5Of(mp) : null;
         if (md5 != null) {
             new Thread(new Runnable() {
                 @Override public void run() {
@@ -1399,8 +1462,6 @@ public class MainActivity extends Activity {
                 }
             }, "tts-cloud-delete").start();
         }
-
-        log("INFO", "音频已删除：" + e.name);
     }
 
     /** 通过 MediaStore.Files 删除（用于删 .ttsmap 这类非媒体文件）。 */
@@ -1484,6 +1545,68 @@ public class MainActivity extends Activity {
      * 做成可点击的样式，方便以后挂功能（重新生成、手动指定文本等）。
      * 同时关闭滚动跟随，避免提示被滚走。
      */
+    // ---- 云端查找动画 ----
+    private final android.os.Handler animHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private Runnable animRunnable = null;
+    private static final String[] ANIM_DOTS = {"", ".", "..", "..."};
+
+    /** 启动「正在云端查找」的省略号动画，并让进度条转起来。 */
+    private void startLostFetchAnimation() {
+        stopLostFetchAnimation();
+        try {
+            progressBar.setVisibility(View.VISIBLE);
+            progressBar.setIndeterminate(true);
+            tvTime.setVisibility(View.VISIBLE);
+            tvTime.setText("查找中");
+        } catch (Throwable ignored) {}
+
+        animRunnable = new Runnable() {
+            int step = 0;
+            @Override public void run() {
+                if (!showingLostPlaceholder) { stopLostFetchAnimation(); return; }
+                step = (step + 1) % ANIM_DOTS.length;
+                String dots = ANIM_DOTS[step];
+                // 就地刷新正文里的省略号
+                renderLostLoadingText(dots);
+                animHandler.postDelayed(this, 400);
+            }
+        };
+        animHandler.post(animRunnable);
+    }
+
+    /** 停止动画，恢复进度条原状。 */
+    private void stopLostFetchAnimation() {
+        if (animRunnable != null) {
+            animHandler.removeCallbacks(animRunnable);
+            animRunnable = null;
+        }
+        try {
+            progressBar.setIndeterminate(false);
+            progressBar.setVisibility(View.GONE);
+            tvTime.setVisibility(View.GONE);
+        } catch (Throwable ignored) {}
+    }
+
+    /** 更新「正在查找」的省略号（整段重绘，但只改文字，不影响交互）。 */
+    private void renderLostLoadingText(String dots) {
+        try {
+            android.text.Editable ed = etInput.getText();
+            if (ed == null) return;
+            String full = ed.toString();
+            String base = "正在云端查找这份音频的映射表";
+            int idx = full.indexOf(base);
+            if (idx < 0) return;
+            int s = idx + base.length();
+            int e = s;
+            while (e < full.length() && full.charAt(e) == '.') e++;
+            restoringSession = true;
+            ed.replace(s, e, dots);
+            restoringSession = false;
+        } catch (Throwable t) {
+            log("WARN", "动画刷新失败: " + t.getMessage());
+        }
+    }
+
     /** 占位提示的三种状态。 */
     private static final int LOST_IDLE    = 0;   // 初始：可点「从网上下载」
     private static final int LOST_LOADING = 1;   // 正在下载
@@ -1496,6 +1619,7 @@ public class MainActivity extends Activity {
     /** 重新渲染「原文丢失」占位提示（就地更新，不离开输入框）。 */
     private void renderTextLostPlaceholder(int state) {
         showingLostPlaceholder = true;
+        if (state != LOST_LOADING) stopLostFetchAnimation();
 
         String titleTxt = TEXT_LOST_HINT;
         String bodyTxt;
@@ -1658,6 +1782,7 @@ public class MainActivity extends Activity {
         // 就地切到「下载中」，不弹窗、不离开输入框
         tvStatus.setText("正在从云端查找…");
         renderTextLostPlaceholder(LOST_LOADING);
+        startLostFetchAnimation();   // 省略号动画 + 进度条
         log("INFO", "开始从云端查找映射表，音频=" + work.getName()
             + "（" + (work.length() / 1024) + " KB）");
 
@@ -1668,6 +1793,7 @@ public class MainActivity extends Activity {
                     if (md5 == null) {
                         runOnUiThread(new Runnable() { @Override public void run() {
                             tvStatus.setText("原文已丢失");
+                            stopLostFetchAnimation();
                             renderTextLostPlaceholder(LOST_NOTFOUND);
                         }});
                         return;
@@ -1681,6 +1807,7 @@ public class MainActivity extends Activity {
                                 || found.mapData.trim().length() == 0) {
                                 tvStatus.setText("原文已丢失");
                                 log("WARN", "云端没有这份音频的映射表");
+                                stopLostFetchAnimation();
                                 renderTextLostPlaceholder(LOST_NOTFOUND);
                                 return;
                             }
@@ -4117,6 +4244,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+
+        if (requestCode == REQUEST_DELETE_AUDIO) {
+            handleSystemDeleteResult(requestCode, resultCode);
+            return;
+        }
 
         if (requestCode == REQUEST_OPEN_DOCUMENT) {
             if (resultCode != RESULT_OK || data == null) return;

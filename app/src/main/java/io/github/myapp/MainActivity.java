@@ -351,6 +351,7 @@ public class MainActivity extends Activity {
 
     private void startCursorFollow() {
         setInputEditable(false);   // 播放期间禁止编辑文本框
+        setVolumeEditable(false);  // 播放期间禁止拖动音量
         uiHandler.removeCallbacks(cursorUpdateRunnable);
         uiHandler.post(cursorUpdateRunnable);
     }
@@ -367,7 +368,26 @@ public class MainActivity extends Activity {
         if (!stillPlaying && !previewMode) {
             // 占位提示状态下文本框要一直锁着（点了提示才恢复输入）
             setInputEditable(!showingLostPlaceholder);
+            setVolumeEditable(true);
         }
+    }
+
+    /**
+     * 控制音量条是否可拖动。
+     * 播放中拖动会实时改 player gain，但音频已按旧音量合成，容易让人误会；
+     * 生成中改音量会导致签名变化。所以这两个阶段一律锁住。
+     */
+    private void setVolumeEditable(final boolean editable) {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (seekVolume == null) return;
+                    seekVolume.setEnabled(editable);
+                    seekVolume.setAlpha(editable ? 1.0f : 0.45f);
+                    log("INFO", editable ? "音量条已解锁" : "音量条已锁定");
+                } catch (Throwable ignored) {}
+            }
+        });
     }
 
     /**
@@ -734,9 +754,15 @@ public class MainActivity extends Activity {
         String name;            // 文件名
         File file;              // 文件引用（可能为 null）
         android.net.Uri uri;    // MediaStore URI（file 为 null 时用）
+        android.net.Uri deleteUri;  // 删除用的 MediaStore URI（有它才能走 MediaStore 删）
         long size;
         long date;
         AudioEntry(String n) { name = n; }
+        /** 绝对路径，用于定位 .ttsmap；取不到返回 null。 */
+        String absPath() {
+            if (file != null) return file.getAbsolutePath();
+            return null;
+        }
     }
 
     /**
@@ -805,9 +831,11 @@ public class MainActivity extends Activity {
                 e.date = (iDate >= 0 ? cur.getLong(iDate) * 1000L : 0);
                 // 试着拼出真实路径（读映射表需要）
                 e.file = guessFileInEdgeTtsDir(name);
-                if (e.file == null && iId >= 0) {
-                    e.uri = android.content.ContentUris.withAppendedId(collection,
-                        cur.getLong(iId));
+                if (iId >= 0) {
+                    android.net.Uri itemUri = android.content.ContentUris.withAppendedId(
+                        collection, cur.getLong(iId));
+                    e.deleteUri = itemUri;
+                    if (e.file == null) e.uri = itemUri;
                 }
                 out.add(e);
                 cnt++;
@@ -856,6 +884,12 @@ public class MainActivity extends Activity {
                 e.date = (iDate >= 0 ? cur.getLong(iDate) * 1000L : 0);
                 File f = new File(data);
                 e.file = f.exists() ? f : guessFileInEdgeTtsDir(name);
+                int iId = cur.getColumnIndex(
+                    android.provider.MediaStore.Files.FileColumns._ID);
+                if (iId >= 0) {
+                    e.deleteUri = android.content.ContentUris.withAppendedId(
+                        collection, cur.getLong(iId));
+                }
                 out.add(e);
                 cnt++;
             }
@@ -1040,11 +1074,17 @@ public class MainActivity extends Activity {
                         for (int i = 0; i < list.size(); i++) {
                             final AudioEntry e = list.get(i);
 
+                            // 外层横向：左边信息（可点播放），右边删除按钮
+                            LinearLayout wrap = new LinearLayout(MainActivity.this);
+                            wrap.setOrientation(LinearLayout.HORIZONTAL);
+                            wrap.setBackgroundResource(R.drawable.bg_dialog_item);
+                            wrap.setGravity(android.view.Gravity.CENTER_VERTICAL);
+
                             LinearLayout row = new LinearLayout(MainActivity.this);
                             row.setOrientation(LinearLayout.VERTICAL);
-                            row.setPadding((int)(16*dens), (int)(11*dens), (int)(16*dens), (int)(11*dens));
-                            row.setBackgroundResource(R.drawable.bg_dialog_item);
-                            row.setClickable(true);
+                            row.setPadding((int)(16*dens), (int)(11*dens), (int)(8*dens), (int)(11*dens));
+                            row.setLayoutParams(new LinearLayout.LayoutParams(
+                                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
                             // 文件名
                             TextView tvName = new TextView(MainActivity.this);
@@ -1066,13 +1106,37 @@ public class MainActivity extends Activity {
                             tvMeta.setPadding(0, (int)(3*dens), 0, 0);
                             row.addView(tvMeta);
 
+                            row.setClickable(true);
                             row.setOnClickListener(new View.OnClickListener() {
                                 @Override public void onClick(View v) {
                                     dialog.dismiss();
                                     loadAudioEntry(e);
                                 }
                             });
-                            ll.addView(row);
+                            wrap.addView(row);
+
+                            // 删除按钮
+                            TextView tvDel = new TextView(MainActivity.this);
+                            tvDel.setText("删除");
+                            tvDel.setTextSize(12);
+                            tvDel.setTextColor(0xFFC62828);
+                            tvDel.setPadding((int)(12*dens), (int)(10*dens), (int)(16*dens), (int)(10*dens));
+                            tvDel.setClickable(true);
+                            final AudioEntry entryForDel = e;
+                            tvDel.setOnClickListener(new View.OnClickListener() {
+                                @Override public void onClick(View v) {
+                                    confirmDeleteAudio(entryForDel, new Runnable() {
+                                        @Override public void run() {
+                                            // 删掉后刷新列表
+                                            dialog.dismiss();
+                                            showAudioLibraryNow();
+                                        }
+                                    });
+                                }
+                            });
+                            wrap.addView(tvDel);
+
+                            ll.addView(wrap);
 
                             // 分隔线
                             if (i < list.size() - 1) {
@@ -1087,6 +1151,154 @@ public class MainActivity extends Activity {
                 });
             }
         }, "EdgeTTS-scanLib").start();
+    }
+
+    // ======================= 云端映射表同步 =======================
+
+    private static final String PREFS_MD5 = "tts_audio_md5";
+
+    /** 记住某个音频文件的 MD5（key=绝对路径）。 */
+    private void saveAudioMd5(String audioPath, String md5) {
+        try {
+            if (audioPath == null || md5 == null) return;
+            getSharedPreferences(PREFS_MD5, MODE_PRIVATE).edit()
+                .putString(audioPath, md5).apply();
+        } catch (Throwable ignored) {}
+    }
+
+    /** 取某音频文件的 MD5：先查本地记录，没有就算（并缓存）。 */
+    private String audioMd5Of(String audioPath) {
+        if (audioPath == null) return null;
+        try {
+            String cached = getSharedPreferences(PREFS_MD5, MODE_PRIVATE)
+                .getString(audioPath, null);
+            if (cached != null) return cached;
+        } catch (Throwable ignored) {}
+        File f = new File(audioPath);
+        String md5 = MapCloud.fileMd5(f);
+        if (md5 != null) saveAudioMd5(audioPath, md5);
+        return md5;
+    }
+
+    /**
+     * 弹出「删除这个音频」确认框，确认后删 mp3 + 同名 .ttsmap。
+     */
+    private void confirmDeleteAudio(final AudioEntry e, final Runnable onDeleted) {
+        String mapNote = "";
+        String mp = e.absPath();
+        if (mp != null) {
+            File mf = new File(mapPathFor(mp));
+            if (mf.exists()) mapNote = "\n\n对应的映射表（.ttsmap）也会一起删除。";
+        }
+        showConfirmDialog(
+            "删除音频？",
+            "将会删除：\n" + e.name + mapNote,
+            "删除",
+            new Runnable() {
+                @Override public void run() {
+                    final String[] err = new String[1];
+                    deleteAudioEntry(e, err);
+                    if (err[0] == null) {
+                        Toast.makeText(MainActivity.this, "已删除 " + e.name, Toast.LENGTH_SHORT).show();
+                        if (onDeleted != null) onDeleted.run();
+                    } else {
+                        Toast.makeText(MainActivity.this, "删除失败：" + err[0], Toast.LENGTH_LONG).show();
+                    }
+                }
+            });
+    }
+
+    /** 实际执行删除：mp3 优先走 MediaStore，再删同目录的 .ttsmap。 */
+    private void deleteAudioEntry(AudioEntry e, String[] errOut) {
+        boolean mp3Deleted = false;
+
+        // 1. 删除 mp3
+        if (e.deleteUri != null) {
+            try {
+                int n = getContentResolver().delete(e.deleteUri, null, null);
+                if (n > 0) mp3Deleted = true;
+            } catch (Throwable t) {
+                log("WARN", "MediaStore 删除失败: " + t.getMessage());
+            }
+        }
+        if (!mp3Deleted && e.file != null && e.file.exists()) {
+            try { mp3Deleted = e.file.delete(); } catch (Throwable t) {
+                log("WARN", "文件删除失败: " + t.getMessage());
+            }
+        }
+        if (!mp3Deleted) {
+            if (errOut != null) errOut[0] = "无法删除（可能没有权限）";
+            return;
+        }
+
+        // 2. 删除同名映射表
+        String mp = e.absPath();
+        if (mp == null && e.file != null) mp = e.file.getAbsolutePath();
+        if (mp != null) {
+            File mf = new File(mapPathFor(mp));
+            if (mf.exists()) {
+                boolean ok = false;
+                try { ok = mf.delete(); } catch (Throwable ignored) {}
+                if (!ok) {
+                    // MediaStore 路径优先，失败再试 Files 表
+                    ok = deleteViaMediaStoreFiles(mf);
+                }
+                log(ok ? "INFO" : "WARN",
+                    (ok ? "映射表已删除：" : "映射表删除失败：") + mf.getAbsolutePath());
+            }
+        }
+
+        // 3. 如果删的正是当前加载的那个音频，清掉内存里的引用
+        try {
+            String cur = (mergedAudioFile != null) ? mergedAudioFile.getAbsolutePath() : null;
+            if (cur != null && cur.contains("loaded_audio_work")) {
+                log("INFO", "删除的是当前已加载音频的源文件，播放缓冲不受影响");
+            }
+        } catch (Throwable ignored) {}
+
+        // 4. 同步删掉云端的映射表
+        final String md5 = audioMd5Of(mp != null ? mp : (e.file != null ? e.file.getAbsolutePath() : null));
+        if (md5 != null) {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    MapCloud.delete(MainActivity.this, md5, true);
+                }
+            }, "tts-cloud-delete").start();
+        }
+
+        log("INFO", "音频已删除：" + e.name);
+    }
+
+    /** 通过 MediaStore.Files 删除（用于删 .ttsmap 这类非媒体文件）。 */
+    private boolean deleteViaMediaStoreFiles(File f) {
+        try {
+            android.net.Uri collection =
+                android.provider.MediaStore.Files.getContentUri("external");
+            String[] proj = new String[]{
+                android.provider.MediaStore.Files.FileColumns._ID,
+                android.provider.MediaStore.Files.FileColumns.DATA
+            };
+            android.database.Cursor cur = getContentResolver().query(collection, proj, null, null, null);
+            if (cur == null) return false;
+            try {
+                int iId = cur.getColumnIndex(android.provider.MediaStore.Files.FileColumns._ID);
+                int iData = cur.getColumnIndex(android.provider.MediaStore.Files.FileColumns.DATA);
+                String target = f.getAbsolutePath();
+                while (cur.moveToNext()) {
+                    String data = iData >= 0 ? cur.getString(iData) : null;
+                    if (data != null && data.equals(target)) {
+                        android.net.Uri item = android.content.ContentUris.withAppendedId(
+                            collection, cur.getLong(iId));
+                        return getContentResolver().delete(item, null, null) > 0;
+                    }
+                }
+            } finally {
+                try { cur.close(); } catch (Throwable ignored) {}
+            }
+        } catch (Throwable t) {
+            log("WARN", "Files 表删除失败: " + t.getMessage());
+        }
+        return false;
     }
 
     /** 从音频库选中一个文件并加载。 */
@@ -1171,29 +1383,139 @@ public class MainActivity extends Activity {
         log("INFO", "点击了「原文丢失」占位提示");
         showConfirmDialog(
             TEXT_LOST_HINT,
-            "这份音频没有保存原文本，所以无法还原文字内容，也就无法精确高亮。\n\n"
-            + "你可以：\n"
-            + "· 在下面输入框里手动输入这份音频对应的文字（有完整原文才准）\n"
-            + "· 或者用原来的文字重新生成一次\n\n"
-            + "要不要现在清空占位提示、开始输入文字？",
-            "开始输入",
+            "本地没有这份音频的映射表，所以无法还原原文，也就无法精确高亮。\n\n"
+            + "要不要从网上下载？\n"
+            + "（会先用音频指纹在云端查找，找到就自动填回原文并恢复精确高亮）",
+            "手动输入", null,
+            "从网上下载",
             new Runnable() {
                 @Override public void run() {
-                    clearTextLostPlaceholder();
-                    restoringSession = true;
-                    etInput.setText("");
-                    restoringSession = false;
-                    etInput.setFocusableInTouchMode(true);
-                    etInput.requestFocus();
-                    tvCount.setText("0 字");
-                    tvStatus.setText("请输入这份音频对应的文字");
-                    android.view.inputmethod.InputMethodManager imm =
-                        (android.view.inputmethod.InputMethodManager)
-                        getSystemService(INPUT_METHOD_SERVICE);
-                    if (imm != null) imm.showSoftInput(etInput,
-                        android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+                    downloadMapFromCloud();
+                }
+            },
+            new Runnable() {
+                @Override public void run() {
+                    startManualInput();
                 }
             });
+    }
+
+    /** 清空占位提示，让用户手动输入原文。 */
+    private void startManualInput() {
+        clearTextLostPlaceholder();
+        restoringSession = true;
+        etInput.setText("");
+        restoringSession = false;
+        etInput.setFocusableInTouchMode(true);
+        etInput.requestFocus();
+        tvCount.setText("0 字");
+        tvStatus.setText("请输入这份音频对应的文字");
+        android.view.inputmethod.InputMethodManager imm =
+            (android.view.inputmethod.InputMethodManager)
+            getSystemService(INPUT_METHOD_SERVICE);
+        if (imm != null) imm.showSoftInput(etInput,
+            android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+    }
+
+    /**
+     * 从云端拉回映射表：
+     *  1. 算当前已加载音频的 MD5
+     *  2. 查云端
+     *  3. 命中 → 写本地 .ttsmap、填回原文、恢复精确高亮
+     */
+    private void downloadMapFromCloud() {
+        final File work = mergedAudioFile;
+        if (work == null || !work.exists() || work.length() <= 0) {
+            Toast.makeText(this, "当前没有可用的音频", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        tvStatus.setText("正在从云端查找映射表…");
+        log("INFO", "开始从云端查找映射表，音频=" + work.getName()
+            + "（" + (work.length() / 1024) + " KB）");
+
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    final String md5 = MapCloud.fileMd5(work);
+                    if (md5 == null) {
+                        runOnUiThread(new Runnable() { @Override public void run() {
+                            tvStatus.setText("原文已丢失");
+                            Toast.makeText(MainActivity.this,
+                                "计算音频指纹失败", Toast.LENGTH_LONG).show();
+                        }});
+                        return;
+                    }
+                    log("INFO", "音频指纹=" + md5);
+
+                    final MapCloud.Found found = MapCloud.fetch(MainActivity.this, md5);
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            if (found == null || found.mapData == null
+                                || found.mapData.trim().length() == 0) {
+                                tvStatus.setText("原文已丢失");
+                                log("WARN", "云端没有这份音频的映射表");
+                                Toast.makeText(MainActivity.this,
+                                    "云端没有这份音频的记录", Toast.LENGTH_LONG).show();
+                                return;
+                            }
+                            applyCloudMap(found, md5);
+                        }
+                    });
+                } catch (Throwable t) {
+                    log("WARN", "云端查找异常: " + t.getMessage());
+                    runOnUiThread(new Runnable() { @Override public void run() {
+                        tvStatus.setText("原文已丢失");
+                        Toast.makeText(MainActivity.this,
+                            "云端查找失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
+                    }});
+                }
+            }
+        }, "tts-cloud-fetch").start();
+    }
+
+    /** 把云端找到的映射表落地到本地，并刷新 UI。 */
+    private void applyCloudMap(MapCloud.Found f, String md5) {
+        try {
+            File work = mergedAudioFile;
+            if (work == null) return;
+
+            // 1. 写本地 .ttsmap
+            String mp = mapPathFor(work.getAbsolutePath());
+            File mf = new File(mp);
+            if (!MapCloud.writeFile(mf, f.mapData)) {
+                Toast.makeText(this, "写入本地映射表失败", Toast.LENGTH_LONG).show();
+                return;
+            }
+            log("INFO", "云端映射表已落地本地：" + mp);
+
+            // 2. 重新解析映射表（会顺带把原文读进 origText）
+            final String[] origText = new String[1];
+            boolean ok = loadWordMap(work.getAbsolutePath(), origText);
+
+            // 3. 填回原文
+            String t = origText[0];
+            if (t == null || t.length() == 0) {
+                t = f.original;
+            }
+            if (t != null && t.length() > 0) {
+                clearTextLostPlaceholder();
+                restoringSession = true;
+                etInput.setText(t);
+                restoringSession = false;
+                tvCount.setText(t.length() + " 字");
+                audioSourceText = t;
+                hasExactWordMap = ok;
+                tvStatus.setText("已从云端恢复 ✓  " + t.length() + " 字，高亮精确对齐");
+                Toast.makeText(this, "已从云端下载映射表", Toast.LENGTH_SHORT).show();
+                log("INFO", "已从云端恢复原文：" + t.length() + " 字，"
+                    + mergedWordBoundaries.size() + " 个词");
+            } else {
+                tvStatus.setText("已从云端下载映射表，但没有原文");
+            }
+        } catch (Throwable t) {
+            log("WARN", "应用云端映射表失败: " + t.getMessage());
+            Toast.makeText(this, "恢复失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
+        }
     }
 
     /** 退出占位状态（重新生成或重新导入文本时调用）。 */
@@ -1217,6 +1539,107 @@ public class MainActivity extends Activity {
     private void showConfirmDialog(String title, String message,
                                    String okText, final Runnable onOk) {
         showConfirmDialog(title, message, "取消", null, okText, onOk);
+    }
+
+    /**
+     * 三按钮版：左（次要）| 中（主推，绿色）| 右。
+     * 用于占位提示：手动输入 / 从网上下载。
+     */
+    private void showConfirmDialog(String title, String message,
+                                   String leftText, final Runnable onLeft,
+                                   String midText, final Runnable onMid,
+                                   final Runnable onRight) {
+        final android.app.Dialog dialog = new android.app.Dialog(this);
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundResource(R.drawable.bg_dialog);
+        root.setPadding(0, (int)(16*getResources().getDisplayMetrics().density), 0, 0);
+
+        float dens = getResources().getDisplayMetrics().density;
+
+        TextView tvTitle = new TextView(this);
+        tvTitle.setText(title);
+        tvTitle.setTextSize(16);
+        tvTitle.setTypeface(null, android.graphics.Typeface.BOLD);
+        tvTitle.setTextColor(getResources().getColor(R.color.textMain));
+        tvTitle.setPadding((int)(18*dens), 0, (int)(18*dens), (int)(10*dens));
+        root.addView(tvTitle);
+
+        View l1 = new View(this);
+        l1.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 1));
+        l1.setBackgroundColor(getResources().getColor(R.color.divider));
+        root.addView(l1);
+
+        TextView tvMsg = new TextView(this);
+        tvMsg.setText(message);
+        tvMsg.setTextSize(13);
+        tvMsg.setTextColor(getResources().getColor(R.color.textSub));
+        tvMsg.setLineSpacing(0, 1.3f);
+        tvMsg.setPadding((int)(18*dens), (int)(14*dens), (int)(18*dens), (int)(16*dens));
+        root.addView(tvMsg);
+
+        View l2 = new View(this);
+        l2.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 1));
+        l2.setBackgroundColor(getResources().getColor(R.color.divider));
+        root.addView(l2);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        root.addView(btnRow);
+
+        // 左按钮
+        TextView tvLeft = new TextView(this);
+        tvLeft.setText(leftText != null ? leftText : "取消");
+        tvLeft.setTextSize(14);
+        tvLeft.setGravity(android.view.Gravity.CENTER);
+        tvLeft.setTextColor(getResources().getColor(R.color.textSub));
+        tvLeft.setPadding(0, (int)(14*dens), 0, (int)(14*dens));
+        tvLeft.setBackgroundResource(R.drawable.bg_dialog_item);
+        tvLeft.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        tvLeft.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                dialog.dismiss();
+                if (onLeft != null) onLeft.run();
+            }
+        });
+        btnRow.addView(tvLeft);
+
+        View vLine = new View(this);
+        vLine.setLayoutParams(new LinearLayout.LayoutParams(1, LinearLayout.LayoutParams.MATCH_PARENT));
+        vLine.setBackgroundColor(getResources().getColor(R.color.divider));
+        btnRow.addView(vLine);
+
+        // 中按钮（主推，绿色）
+        TextView tvMid = new TextView(this);
+        tvMid.setText(midText);
+        tvMid.setTextSize(14);
+        tvMid.setGravity(android.view.Gravity.CENTER);
+        tvMid.setTextColor(0xFF2E7D32);
+        tvMid.setTypeface(null, android.graphics.Typeface.BOLD);
+        tvMid.setPadding(0, (int)(14*dens), 0, (int)(14*dens));
+        tvMid.setBackgroundResource(R.drawable.bg_dialog_item);
+        tvMid.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        tvMid.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                dialog.dismiss();
+                if (onMid != null) onMid.run();
+            }
+        });
+        btnRow.addView(tvMid);
+
+        dialog.setContentView(root);
+        dialog.setCanceledOnTouchOutside(true);
+        android.view.Window win = dialog.getWindow();
+        if (win != null) {
+            win.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0x00000000));
+            int w = (int) (getResources().getDisplayMetrics().widthPixels * 0.82f);
+            win.setLayout(w, android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        dialog.show();
     }
 
     /**
@@ -1375,6 +1798,27 @@ public class MainActivity extends Activity {
             pw.flush();
             log("INFO", "映射表已保存：" + mp + "（" + mergedWordBoundaries.size()
                 + " 个词，含原文 " + textLen + " 字）");
+
+            // 同步一份到云端（后台线程，失败不影响本地）
+            final File mp3F = new File(mp3Path);
+            final File mapF = f;
+            final int fTextLen = textLen;
+            final String fText = fullText;
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        String md5 = MapCloud.fileMd5(mp3F);
+                        if (md5 == null) { log("WARN", "算不出音频指纹，跳过云端同步"); return; }
+                        saveAudioMd5(mp3F.getAbsolutePath(), md5);   // 存本地，供以后查找
+                        String mapContent = MapCloud.readFile(mapF);
+                        MapCloud.upload(MainActivity.this, md5, mp3F.getName(),
+                            fTextLen, fText, mapContent);
+                    } catch (Throwable t) {
+                        log("WARN", "云端同步异常: " + t.getMessage());
+                    }
+                }
+            }, "tts-cloud-upload").start();
+
             return true;
         } catch (Throwable t) {
             log("WARN", "保存映射表失败: " + t.getMessage());
@@ -1651,6 +2095,13 @@ public class MainActivity extends Activity {
         setContentView(R.layout.main);
 
         log("INFO", "App 启动, cacheDir=" + getExternalCacheDir().getAbsolutePath());
+
+        // 云端同步：注入日志回调
+        MapCloud.setLogger(new MapCloud.Log() {
+            @Override public void log(String level, String msg) {
+                MainActivity.this.log(level, msg);
+            }
+        });
 
         bindViews();
 
@@ -2289,7 +2740,10 @@ public class MainActivity extends Activity {
         if (!busy && !showingLostPlaceholder) {
             boolean playing = false;
             try { playing = (mediaPlayer != null && mediaPlayer.isPlaying()); } catch (Throwable ignored) {}
-            if (!playing) setInputEditable(true);
+            if (!playing) {
+                setInputEditable(true);
+                setVolumeEditable(true);
+            }
         }
         // 只要没在干活，开始按钮就能点（重新合成会覆盖旧 chunks）
         btnStart.setEnabled(!busy);
@@ -2590,6 +3044,7 @@ public class MainActivity extends Activity {
 
         currentAction = StopReason.SYNTHESIZING;
         setInputEditable(false, "生成中");   // 生成期间禁止改文本，否则分段和音频对不上
+        setVolumeEditable(false);            // 生成期间禁止拖音量，否则签名对不上
         final String shortName = getSelectedShortName();
         final int finalRate = ratePercent;
         final int finalVolume = volumePercent;

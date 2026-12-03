@@ -1,0 +1,97 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:background="@drawable/bg_dialog"
+    android:paddingTop="16dp">
+
+    <!-- 标题区 -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:paddingHorizontal="18dp"
+        android:paddingBottom="12dp">
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="音频库"
+            android:textSize="16sp"
+            android:textStyle="bold"
+            android:textColor="@color/textMain" />
+
+        <TextView
+            android:id="@+id/tvLibCount"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text=""
+            android:textSize="12sp"
+            android:textColor="@color/textSub" />
+    </LinearLayout>
+
+    <!-- 分隔线 -->
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="@color/divider" />
+
+    <!-- 加载中提示 -->
+    <TextView
+        android:id="@+id/tvLibLoading"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingVertical="24dp"
+        android:gravity="center"
+        android:text="正在扫描…"
+        android:textSize="13sp"
+        android:textColor="@color/textSub" />
+
+    <!-- 文件列表 -->
+    <ScrollView
+        android:id="@+id/svLibList"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:id="@+id/llLibItems"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical" />
+    </ScrollView>
+
+    <!-- 空列表提示 -->
+    <TextView
+        android:id="@+id/tvLibEmpty"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingVertical="28dp"
+        android:gravity="center"
+        android:text="还没有生成过音频\n生成并下载后就会出现在这里"
+        android:textSize="13sp"
+        android:textColor="@color/textSub"
+        android:visibility="gone" />
+
+    <!-- 底部关闭 -->
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="@color/divider" />
+
+    <TextView
+        android:id="@+id/tvLibClose"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingVertical="14dp"
+        android:gravity="center"
+        android:text="关闭"
+        android:textSize="15sp"
+        android:textColor="@color/textSub"
+        android:background="@drawable/bg_dialog_item" />
+
+</LinearLayout>

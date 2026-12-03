@@ -150,6 +150,38 @@
                 android:textSize="12sp" />
         </LinearLayout>
 
+        <!-- 音量 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical"
+            android:layout_marginTop="2dp">
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="音量"
+                android:textSize="12sp"
+                android:textColor="@color/textSub" />
+            <SeekBar
+                android:id="@+id/seekVolume"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:max="200"
+                android:progress="130"
+                android:layout_marginStart="6dp"
+                android:layout_marginEnd="6dp" />
+            <TextView
+                android:id="@+id/tvVolume"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="42dp"
+                android:gravity="center"
+                android:text="+30%"
+                android:textSize="12sp" />
+        </LinearLayout>
+
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -247,7 +279,12 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:text="就绪"
-                android:textSize="12sp" />
+                android:textSize="12sp"
+                android:maxLines="1"
+                android:ellipsize="end"
+                android:clickable="true"
+                android:focusable="true"
+                android:background="@drawable/bg_dialog_item" />
 
             <ProgressBar
                 android:id="@+id/progressBar"

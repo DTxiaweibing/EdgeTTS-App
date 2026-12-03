@@ -1484,107 +1484,111 @@ public class MainActivity extends Activity {
      * 做成可点击的样式，方便以后挂功能（重新生成、手动指定文本等）。
      * 同时关闭滚动跟随，避免提示被滚走。
      */
+    /** 占位提示的三种状态。 */
+    private static final int LOST_IDLE    = 0;   // 初始：可点「从网上下载」
+    private static final int LOST_LOADING = 1;   // 正在下载
+    private static final int LOST_NOTFOUND= 2;   // 云端也没有
+
     private void showTextLostPlaceholder() {
+        renderTextLostPlaceholder(LOST_IDLE);
+    }
+
+    /** 重新渲染「原文丢失」占位提示（就地更新，不离开输入框）。 */
+    private void renderTextLostPlaceholder(int state) {
         showingLostPlaceholder = true;
 
-        // 整段说明直接显示在文本框里，不再弹窗。
-        // 布局：加粗标题 + 灰色正文 + 两个绿色下划线按钮（可点）
         String titleTxt = TEXT_LOST_HINT;
-        String bodyTxt =
-            "本地没有这份音频的映射表，所以无法还原原文，也就无法精确高亮。\n"
-            + "要不要从网上下载？会先用音频指纹在云端查找，找到就自动填回原文并恢复精确高亮。\n";
-        String btnDownload = "从网上下载";
-        String btnManual   = "手动输入";
+        String bodyTxt;
+        String btnText = null;
 
-        String all = titleTxt + "\n\n" + bodyTxt + "\n" + btnDownload + "      " + btnManual;
+        if (state == LOST_LOADING) {
+            bodyTxt = "正在云端查找这份音频的映射表…";
+        } else if (state == LOST_NOTFOUND) {
+            bodyTxt = "云端也没有这份音频的记录，暂时无法恢复原文。\n"
+                + "你可以导入对应的 txt，或者用原文字重新生成一次。";
+        } else {
+            bodyTxt = "本地没有这份音频的映射表，所以无法还原原文，"
+                + "也就无法精确高亮。要用音频指纹到云端找一下吗？";
+            btnText = "从网上下载";
+        }
+
+        // 组装：标题 + 空行 + 正文 [+ 空行 + 按钮]
+        StringBuilder allB = new StringBuilder();
+        allB.append(titleTxt).append("\n\n").append(bodyTxt);
+        int pBtn = -1;
+        if (btnText != null) {
+            allB.append("\n\n");
+            pBtn = allB.length();
+            allB.append(btnText);
+        }
+        String all = allB.toString();
+
         android.text.SpannableString ss = new android.text.SpannableString(all);
 
-        int pTitle = 0;
-        int pBody  = pTitle + titleTxt.length() + 2;          // 跳过 "\n\n"
-        int pDl    = all.indexOf(btnDownload);
-        int pMn    = all.indexOf(btnManual);
-
-        // 标题：加粗 + 主色
+        // 标题：加粗 + 主色 + 居中
         ss.setSpan(new android.text.style.ForegroundColorSpan(0xFF2E7D32),
-            pTitle, pTitle + titleTxt.length(),
-            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            0, titleTxt.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         ss.setSpan(new android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
-            pTitle, pTitle + titleTxt.length(),
-            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        ss.setSpan(new android.text.style.RelativeSizeSpan(1.15f),
-            pTitle, pTitle + titleTxt.length(),
-            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            0, titleTxt.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        ss.setSpan(new android.text.style.RelativeSizeSpan(1.2f),
+            0, titleTxt.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        ss.setSpan(new android.text.style.AlignmentSpan.Standard(
+                android.text.Layout.Alignment.ALIGN_CENTER),
+            0, titleTxt.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
 
-        // 正文：灰色小字
+        // 正文：灰色小字（注意：正文里不要再出现按钮同名文字，否则会被误加样式）
+        int pBody = titleTxt.length() + 2;
         ss.setSpan(new android.text.style.ForegroundColorSpan(0xFF888888),
             pBody, pBody + bodyTxt.length(),
             android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        ss.setSpan(new android.text.style.RelativeSizeSpan(0.92f),
+        ss.setSpan(new android.text.style.RelativeSizeSpan(0.95f),
             pBody, pBody + bodyTxt.length(),
             android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
 
-        // 两个按钮：绿色 + 下划线 + 加粗，明显可点
-        if (pDl >= 0) {
+        // 按钮：绿色 + 下划线 + 加粗 + 居中
+        if (pBtn >= 0) {
+            int pEnd = pBtn + btnText.length();
             ss.setSpan(new android.text.style.ForegroundColorSpan(0xFF2E7D32),
-                pDl, pDl + btnDownload.length(),
-                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                pBtn, pEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             ss.setSpan(new android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
-                pDl, pDl + btnDownload.length(),
-                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                pBtn, pEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             ss.setSpan(new android.text.style.UnderlineSpan(),
-                pDl, pDl + btnDownload.length(),
-                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            final int s1 = pDl, e1 = pDl + btnDownload.length();
+                pBtn, pEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            ss.setSpan(new android.text.style.RelativeSizeSpan(1.08f),
+                pBtn, pEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            ss.setSpan(new android.text.style.AlignmentSpan.Standard(
+                    android.text.Layout.Alignment.ALIGN_CENTER),
+                pBtn, pEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            String finalBtn = btnText;
             ss.setSpan(new android.text.style.ClickableSpan() {
-                @Override public void onClick(View v) { downloadMapFromCloud(); }
+                @Override public void onClick(View v) {
+                    if (showingLostPlaceholder) downloadMapFromCloud();
+                }
                 @Override public void updateDrawState(android.text.TextPaint tp) {
                     tp.setColor(0xFF2E7D32);
                     tp.setUnderlineText(true);
                     tp.setFakeBoldText(true);
                 }
-            }, s1, e1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        }
-        if (pMn >= 0) {
-            ss.setSpan(new android.text.style.ForegroundColorSpan(0xFF2E7D32),
-                pMn, pMn + btnManual.length(),
-                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            ss.setSpan(new android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
-                pMn, pMn + btnManual.length(),
-                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            ss.setSpan(new android.text.style.UnderlineSpan(),
-                pMn, pMn + btnManual.length(),
-                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            final int s2 = pMn, e2 = pMn + btnManual.length();
-            ss.setSpan(new android.text.style.ClickableSpan() {
-                @Override public void onClick(View v) { startManualInput(); }
-                @Override public void updateDrawState(android.text.TextPaint tp) {
-                    tp.setColor(0xFF2E7D32);
-                    tp.setUnderlineText(true);
-                    tp.setFakeBoldText(true);
-                }
-            }, s2, e2, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }, pBtn, pEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
 
         restoringSession = true;
         etInput.setText(ss);
         restoringSession = false;
 
-        // 关键：让 ClickableSpan 生效。EditText 默认不响应 span 点击，
-        // 必须设置 movementMethod + 可点击。
         setupPlaceholderSpans();
 
         tvCount.setText("原文丢失");
-        // 先清掉旧快照，避免锁定时拿上个文本做比对
         lockedTextSnapshot = null;
         stopCursorFollow();
-        // 注意：这里不再 setInputEditable(false)，否则 span 点击会被吞掉。
-        // 改为只禁止键盘输入（filter），保留可点击。
         lockPlaceholderInput();
         lockedTextSnapshot = etInput.getText().toString();
         try { etInput.clearFocus(); etInput.scrollTo(0, 0); } catch (Throwable ignored) {}
 
-        log("WARN", "已显示占位提示（内嵌按钮）");
+        log("WARN", "占位提示状态=" + state);
     }
+
+
 
     /** 让文本框里的 ClickableSpan 能响应点击。 */
     private void setupPlaceholderSpans() {
@@ -1631,23 +1635,6 @@ public class MainActivity extends Activity {
     }
 
 
-    /** 清空占位提示，让用户手动输入原文。 */
-    private void startManualInput() {
-        clearTextLostPlaceholder();
-        restoringSession = true;
-        etInput.setText("");
-        restoringSession = false;
-        etInput.setFocusableInTouchMode(true);
-        etInput.requestFocus();
-        tvCount.setText("0 字");
-        tvStatus.setText("请输入这份音频对应的文字");
-        android.view.inputmethod.InputMethodManager imm =
-            (android.view.inputmethod.InputMethodManager)
-            getSystemService(INPUT_METHOD_SERVICE);
-        if (imm != null) imm.showSoftInput(etInput,
-            android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
-    }
-
     /**
      * 从云端拉回映射表：
      *  1. 算当前已加载音频的 MD5
@@ -1660,7 +1647,9 @@ public class MainActivity extends Activity {
             Toast.makeText(this, "当前没有可用的音频", Toast.LENGTH_SHORT).show();
             return;
         }
-        tvStatus.setText("正在从云端查找映射表…");
+        // 就地切到「下载中」，不弹窗、不离开输入框
+        tvStatus.setText("正在从云端查找…");
+        renderTextLostPlaceholder(LOST_LOADING);
         log("INFO", "开始从云端查找映射表，音频=" + work.getName()
             + "（" + (work.length() / 1024) + " KB）");
 
@@ -1671,8 +1660,7 @@ public class MainActivity extends Activity {
                     if (md5 == null) {
                         runOnUiThread(new Runnable() { @Override public void run() {
                             tvStatus.setText("原文已丢失");
-                            Toast.makeText(MainActivity.this,
-                                "计算音频指纹失败", Toast.LENGTH_LONG).show();
+                            renderTextLostPlaceholder(LOST_NOTFOUND);
                         }});
                         return;
                     }
@@ -1685,30 +1673,33 @@ public class MainActivity extends Activity {
                                 || found.mapData.trim().length() == 0) {
                                 tvStatus.setText("原文已丢失");
                                 log("WARN", "云端没有这份音频的映射表");
-                                Toast.makeText(MainActivity.this,
-                                    "云端没有这份音频的记录", Toast.LENGTH_LONG).show();
+                                renderTextLostPlaceholder(LOST_NOTFOUND);
                                 return;
                             }
-                            applyCloudMap(found, md5);
+                            boolean ok = applyCloudMap(found, md5);
+                            if (!ok) {
+                                renderTextLostPlaceholder(LOST_NOTFOUND);
+                            }
                         }
                     });
                 } catch (Throwable t) {
                     log("WARN", "云端查找异常: " + t.getMessage());
                     runOnUiThread(new Runnable() { @Override public void run() {
                         tvStatus.setText("原文已丢失");
-                        Toast.makeText(MainActivity.this,
-                            "云端查找失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
+                        renderTextLostPlaceholder(LOST_NOTFOUND);
                     }});
                 }
             }
         }, "tts-cloud-fetch").start();
     }
 
-    /** 把云端找到的映射表落地到本地，并刷新 UI。 */
-    private void applyCloudMap(MapCloud.Found f, String md5) {
+
+
+    /** 把云端找到的映射表落地到本地，并刷新 UI。返回是否成功恢复。 */
+    private boolean applyCloudMap(MapCloud.Found f, String md5) {
         try {
             File work = mergedAudioFile;
-            if (work == null) return;
+            if (work == null) return false;
 
             // 1. 写到真实下载目录（持久），这才是"保存到本地"
             boolean savedPermanent = false;
@@ -1734,8 +1725,8 @@ public class MainActivity extends Activity {
             File mf = new File(mp);
             if (!MapCloud.writeFile(mf, f.mapData)) {
                 if (!savedPermanent) {
-                    Toast.makeText(this, "写入本地映射表失败", Toast.LENGTH_LONG).show();
-                    return;
+                    log("WARN", "映射表写入全部失败");
+                    return false;
                 }
                 log("WARN", "缓存副本写入失败，但下载目录已保存");
             }
@@ -1763,12 +1754,14 @@ public class MainActivity extends Activity {
                 Toast.makeText(this, "已从云端下载映射表", Toast.LENGTH_SHORT).show();
                 log("INFO", "已从云端恢复原文：" + t.length() + " 字，"
                     + mergedWordBoundaries.size() + " 个词");
+                return true;
             } else {
                 tvStatus.setText("已从云端下载映射表，但没有原文");
+                return false;
             }
         } catch (Throwable t) {
             log("WARN", "应用云端映射表失败: " + t.getMessage());
-            Toast.makeText(this, "恢复失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
+            return false;
         }
     }
 
@@ -1794,107 +1787,6 @@ public class MainActivity extends Activity {
     private void showConfirmDialog(String title, String message,
                                    String okText, final Runnable onOk) {
         showConfirmDialog(title, message, "取消", null, okText, onOk);
-    }
-
-    /**
-     * 三按钮版：左（次要）| 中（主推，绿色）| 右。
-     * 用于占位提示：手动输入 / 从网上下载。
-     */
-    private void showConfirmDialog(String title, String message,
-                                   String leftText, final Runnable onLeft,
-                                   String midText, final Runnable onMid,
-                                   final Runnable onRight) {
-        final android.app.Dialog dialog = new android.app.Dialog(this);
-        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
-
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundResource(R.drawable.bg_dialog);
-        root.setPadding(0, (int)(16*getResources().getDisplayMetrics().density), 0, 0);
-
-        float dens = getResources().getDisplayMetrics().density;
-
-        TextView tvTitle = new TextView(this);
-        tvTitle.setText(title);
-        tvTitle.setTextSize(16);
-        tvTitle.setTypeface(null, android.graphics.Typeface.BOLD);
-        tvTitle.setTextColor(getResources().getColor(R.color.textMain));
-        tvTitle.setPadding((int)(18*dens), 0, (int)(18*dens), (int)(10*dens));
-        root.addView(tvTitle);
-
-        View l1 = new View(this);
-        l1.setLayoutParams(new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, 1));
-        l1.setBackgroundColor(getResources().getColor(R.color.divider));
-        root.addView(l1);
-
-        TextView tvMsg = new TextView(this);
-        tvMsg.setText(message);
-        tvMsg.setTextSize(13);
-        tvMsg.setTextColor(getResources().getColor(R.color.textSub));
-        tvMsg.setLineSpacing(0, 1.3f);
-        tvMsg.setPadding((int)(18*dens), (int)(14*dens), (int)(18*dens), (int)(16*dens));
-        root.addView(tvMsg);
-
-        View l2 = new View(this);
-        l2.setLayoutParams(new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, 1));
-        l2.setBackgroundColor(getResources().getColor(R.color.divider));
-        root.addView(l2);
-
-        LinearLayout btnRow = new LinearLayout(this);
-        btnRow.setOrientation(LinearLayout.HORIZONTAL);
-        root.addView(btnRow);
-
-        // 左按钮
-        TextView tvLeft = new TextView(this);
-        tvLeft.setText(leftText != null ? leftText : "取消");
-        tvLeft.setTextSize(14);
-        tvLeft.setGravity(android.view.Gravity.CENTER);
-        tvLeft.setTextColor(getResources().getColor(R.color.textSub));
-        tvLeft.setPadding(0, (int)(14*dens), 0, (int)(14*dens));
-        tvLeft.setBackgroundResource(R.drawable.bg_dialog_item);
-        tvLeft.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-        tvLeft.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                dialog.dismiss();
-                if (onLeft != null) onLeft.run();
-            }
-        });
-        btnRow.addView(tvLeft);
-
-        View vLine = new View(this);
-        vLine.setLayoutParams(new LinearLayout.LayoutParams(1, LinearLayout.LayoutParams.MATCH_PARENT));
-        vLine.setBackgroundColor(getResources().getColor(R.color.divider));
-        btnRow.addView(vLine);
-
-        // 中按钮（主推，绿色）
-        TextView tvMid = new TextView(this);
-        tvMid.setText(midText);
-        tvMid.setTextSize(14);
-        tvMid.setGravity(android.view.Gravity.CENTER);
-        tvMid.setTextColor(0xFF2E7D32);
-        tvMid.setTypeface(null, android.graphics.Typeface.BOLD);
-        tvMid.setPadding(0, (int)(14*dens), 0, (int)(14*dens));
-        tvMid.setBackgroundResource(R.drawable.bg_dialog_item);
-        tvMid.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-        tvMid.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                dialog.dismiss();
-                if (onMid != null) onMid.run();
-            }
-        });
-        btnRow.addView(tvMid);
-
-        dialog.setContentView(root);
-        dialog.setCanceledOnTouchOutside(true);
-        android.view.Window win = dialog.getWindow();
-        if (win != null) {
-            win.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0x00000000));
-            int w = (int) (getResources().getDisplayMetrics().widthPixels * 0.82f);
-            win.setLayout(w, android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
-        }
-        dialog.show();
     }
 
     /**

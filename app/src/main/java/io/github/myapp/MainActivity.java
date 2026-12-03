@@ -2075,9 +2075,14 @@ public class MainActivity extends Activity {
 
 
     private void log(String level, String msg) {
-        String time = logTimeFmt.format(new Date());
-        logBuffer.append("[").append(time).append("] [").append(level).append("] ")
-			.append(msg).append("\n");
+        // 多线程（合成线程 / 云端线程 / 扫描线程）都会调这里，StringBuilder 必须加锁，
+        // 否则并发 append 会让内容交错甚至越界崩溃。
+        String time;
+        synchronized (logBuffer) {
+            time = logTimeFmt.format(new Date());
+            logBuffer.append("[").append(time).append("] [").append(level).append("] ")
+                .append(msg).append("\n");
+        }
         android.util.Log.d("EdgeTTSLog", level + ": " + msg);
     }
 
@@ -4010,7 +4015,11 @@ public class MainActivity extends Activity {
     private void showLogDialog() {
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         TextView tv = new TextView(this);
-        final String text = logBuffer.length() == 0 ? "(无日志)" : logBuffer.toString();
+        String snapshot;
+        synchronized (logBuffer) {
+            snapshot = logBuffer.length() == 0 ? "(无日志)" : logBuffer.toString();
+        }
+        final String text = snapshot;
         tv.setText(text);
         int pad = (int) (16 * getResources().getDisplayMetrics().density + 0.5f);
         tv.setPadding(pad, pad, pad, pad);

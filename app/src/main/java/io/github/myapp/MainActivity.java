@@ -147,11 +147,12 @@ public class MainActivity extends Activity {
     private static final int REQUEST_OPEN_DOCUMENT  = 1002;
     private static final int REQUEST_STORAGE_PERM  = 2001;
     private static final int REQUEST_AUDIO_PERM    = 2002;
-    private static final int REQUEST_DELETE_AUDIO   = 2003;
     private static final int REQUEST_ALL_FILES      = 2004;
 
     /** 等待系统删除确认的条目（MediaStore 会弹系统确认框）。 */
     private AudioEntry pendingDeleteEntry = null;
+    /** 权限授予后是否要继续执行保存。 */
+    private volatile boolean pendingSaveAfterPerm = false;
 
     private static final int MAX_CHUNK_SIZE = 500;
 
@@ -1335,15 +1336,19 @@ public class MainActivity extends Activity {
             "删除",
             new Runnable() {
                 @Override public void run() {
+                    // 没有全盘权限 → 先申请，deleteAudioEntry 内部会记录 pendingDeleteEntry
+                    if (!hasAllFilesAccess()) {
+                        deleteAudioEntry(e, new String[1]);   // 触发权限申请
+                        return;
+                    }
                     final String[] err = new String[1];
                     deleteAudioEntry(e, err);
                     if (err[0] != null) {
-                        // 真失败
                         Toast.makeText(MainActivity.this, "删除失败：" + err[0], Toast.LENGTH_LONG).show();
                         return;
                     }
                     // 再确认文件是否真的没了，避免误报
-                    String mp = (e.file != null) ? e.file.getAbsolutePath() : e.absPath();
+                    String mp = (e.file != null) ? e.file.getAbsolutePath() : guessRealPath(e.name);
                     boolean gone = true;
                     if (mp != null) {
                         try { gone = !new File(mp).exists(); } catch (Throwable ignored) {}
@@ -1352,7 +1357,6 @@ public class MainActivity extends Activity {
                         Toast.makeText(MainActivity.this, "已删除 " + e.name, Toast.LENGTH_SHORT).show();
                         if (onDeleted != null) onDeleted.run();
                     }
-                    // gone=false 说明正在等用户授权，不提示
                 }
             });
     }
@@ -1417,8 +1421,10 @@ public class MainActivity extends Activity {
     /** 跳转到系统设置，让用户开启「所有文件访问」。 */
     private void requestAllFilesAccess() {
         try {
-            Toast.makeText(this,
-                "删除文件需要「所有文件访问」权限，请开启后返回", Toast.LENGTH_LONG).show();
+            String hint = pendingSaveAfterPerm
+                ? "下载和删除文件需要「所有文件访问」权限，请开启后返回"
+                : "删除文件需要「所有文件访问」权限，请开启后返回";
+            Toast.makeText(this, hint, Toast.LENGTH_LONG).show();
             Intent intent = new Intent(
                 android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
             intent.setData(Uri.parse("package:" + getPackageName()));
@@ -1434,75 +1440,6 @@ public class MainActivity extends Activity {
                 Toast.makeText(this, "无法打开权限设置", Toast.LENGTH_SHORT).show();
             }
         }
-    }
-
-    /**
-     * 发起系统删除请求（Android 11+）。
-     * 系统会弹一个「允许删除？」对话框，用户同意后 onActivityResult 回调。
-     */
-    private void requestSystemDelete(final AudioEntry e) {
-        pendingDeleteEntry = e;
-        if (Build.VERSION.SDK_INT < 30) {
-            // Android 10 及以下没有 createDeleteRequest，退回旧方式
-            log("WARN", "系统版本太低，无法走删除请求");
-            Toast.makeText(this, "无法删除（可能没有权限）", Toast.LENGTH_LONG).show();
-            pendingDeleteEntry = null;
-            return;
-        }
-        try {
-            java.util.List<android.net.Uri> uris = new java.util.ArrayList<android.net.Uri>();
-            if (e.deleteUri != null) uris.add(e.deleteUri);
-            if (uris.isEmpty()) {
-                Toast.makeText(this, "无法定位文件", Toast.LENGTH_SHORT).show();
-                pendingDeleteEntry = null;
-                return;
-            }
-            android.app.PendingIntent pi = android.provider.MediaStore.createDeleteRequest(
-                getContentResolver(), uris);
-            startIntentSenderForResult(pi.getIntentSender(),
-                REQUEST_DELETE_AUDIO, null, 0, 0, 0);
-            log("INFO", "已发起系统删除请求：" + e.name);
-        } catch (Throwable t) {
-            log("WARN", "发起删除请求失败: " + t.getMessage());
-            Toast.makeText(this, "删除失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
-            pendingDeleteEntry = null;
-        }
-    }
-
-    /** 系统删除回调：删成功了继续清 .ttsmap 和云端。 */
-    private void handleSystemDeleteResult(int requestCode, int resultCode) {
-        final AudioEntry e = pendingDeleteEntry;
-        pendingDeleteEntry = null;
-        if (e == null) return;
-
-        if (resultCode != RESULT_OK) {
-            log("INFO", "用户取消了删除：" + e.name);
-            return;
-        }
-        log("INFO", "系统已允许删除：" + e.name);
-
-        // 关键：先确认文件真的没了，别误报成功
-        boolean gone = true;
-        String mp = (e.file != null) ? e.file.getAbsolutePath() : e.absPath();
-        if (mp != null) {
-            File f = new File(mp);
-            gone = !f.exists();
-            if (!gone) {
-                // 系统说删了但文件还在 → 试着自己删（此时通常已有权限）
-                try { gone = f.delete(); } catch (Throwable ignored) {}
-                log(gone ? "INFO" : "WARN",
-                    "系统删除后文件仍在，自行删除" + (gone ? "成功" : "失败") + "：" + mp);
-            }
-        }
-
-        if (!gone) {
-            Toast.makeText(this, "删除失败：文件仍存在", Toast.LENGTH_LONG).show();
-            return;
-        }
-
-        deleteAuxFiles(e);
-        Toast.makeText(this, "已删除 " + e.name, Toast.LENGTH_SHORT).show();
-        showAudioLibraryNow();
     }
 
     /** 删除 mp3 配套的 .ttsmap 和云端记录（mp3 本体已删）。 */
@@ -4090,6 +4027,20 @@ public class MainActivity extends Activity {
      * 输出：一个完整 mp3（所有 chunk 顺序拼接），以及每段的独立 mp3。
      */
     private void startSaveFlow() {
+        // 下载前先确保有「所有文件访问」权限：
+        //  1. 有权限 → 直接保存
+        //  2. 没权限 → 先弹系统授权页，回来后再保存
+        // 这样以后删除生成的音频（连同 .ttsmap）都不会再被拦。
+        if (Build.VERSION.SDK_INT >= 30 && !hasAllFilesAccess()) {
+            pendingSaveAfterPerm = true;
+            requestAllFilesAccess();
+            return;
+        }
+        startSaveFlowInner();
+    }
+
+    /** 保存的实际入口（权限已就绪时走这里）。 */
+    private void startSaveFlowInner() {
         // Android 10+ (API 30+) 走 MediaStore 自动免权限
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             doSave();
@@ -4326,31 +4277,48 @@ public class MainActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
 
         if (requestCode == REQUEST_ALL_FILES) {
-            // 从权限设置页回来，检查是否已授权
-            if (hasAllFilesAccess()) {
-                log("INFO", "所有文件访问权限已开启");
-                final AudioEntry e = pendingDeleteEntry;
-                pendingDeleteEntry = null;
-                if (e != null) {
-                    final String[] err = new String[1];
-                    deleteAudioEntry(e, err);
-                    if (err[0] == null) {
+            boolean granted = hasAllFilesAccess();
+            log(granted ? "INFO" : "WARN",
+                granted ? "所有文件访问权限已开启" : "所有文件访问权限未授予");
+
+            // 情况A：这是「保存前申请」回来的
+            if (pendingSaveAfterPerm) {
+                pendingSaveAfterPerm = false;
+                if (granted) {
+                    startSaveFlowInner();       // 继续保存
+                } else {
+                    Toast.makeText(this,
+                        "未授权也能下载，但之后删除需要重新申请权限",
+                        Toast.LENGTH_LONG).show();
+                    startSaveFlowInner();       // 仍然保存（MediaStore 路径不需要该权限）
+                }
+                return;
+            }
+
+            // 情况B：这是「删除前申请」回来的
+            final AudioEntry e = pendingDeleteEntry;
+            pendingDeleteEntry = null;
+            if (e == null) return;
+            if (granted) {
+                final String[] err = new String[1];
+                deleteAudioEntry(e, err);
+                if (err[0] != null) {
+                    Toast.makeText(this, "删除失败：" + err[0], Toast.LENGTH_LONG).show();
+                } else {
+                    // 验证真的删了再提示
+                    String mp = (e.file != null) ? e.file.getAbsolutePath() : guessRealPath(e.name);
+                    boolean gone = true;
+                    if (mp != null) {
+                        try { gone = !new File(mp).exists(); } catch (Throwable ignored) {}
+                    }
+                    if (gone) {
                         Toast.makeText(this, "已删除 " + e.name, Toast.LENGTH_SHORT).show();
                         showAudioLibraryNow();
-                    } else {
-                        Toast.makeText(this, "删除失败：" + err[0], Toast.LENGTH_LONG).show();
                     }
                 }
             } else {
-                log("WARN", "用户未授权所有文件访问");
-                pendingDeleteEntry = null;
                 Toast.makeText(this, "没有权限，无法删除", Toast.LENGTH_LONG).show();
             }
-            return;
-        }
-
-        if (requestCode == REQUEST_DELETE_AUDIO) {
-            handleSystemDeleteResult(requestCode, resultCode);
             return;
         }
 

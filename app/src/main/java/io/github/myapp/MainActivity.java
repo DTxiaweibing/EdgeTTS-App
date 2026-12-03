@@ -147,10 +147,6 @@ public class MainActivity extends Activity {
     private static final int REQUEST_OPEN_DOCUMENT  = 1002;
     private static final int REQUEST_ALL_FILES      = 2004;
 
-    /** 等待系统删除确认的条目（MediaStore 会弹系统确认框）。 */
-    private AudioEntry pendingDeleteEntry = null;
-    /** 权限授予后是否要继续执行保存。 */
-    private volatile boolean pendingSaveAfterPerm = false;
 
     private static final int MAX_CHUNK_SIZE = 500;
 
@@ -1025,21 +1021,10 @@ public class MainActivity extends Activity {
         return (v >= 0 ? "+" : "") + v + "%";
     }
 
-    /** 音频库需要的权限（Android 13+ 是 READ_MEDIA_AUDIO，更早是 READ_EXTERNAL_STORAGE）。 */
-    /** 打开音频库前检查权限。 */
+    /** 打开音频库前确保有文件权限。 */
     private void ensureAudioPermissionThen(Runnable action) {
-        // 音频库和下载/删除共用同一个权限：所有文件访问。
-        // 不再申请 READ_MEDIA_AUDIO，避免用户被要求授权两次。
-        if (hasAllFilesAccess()) {
-            action.run();
-            return;
-        }
-        pendingAfterAudioPerm = action;
-        requestAllFilesAccess();
+        runWithFileAccess("打开音频库", action);
     }
-
-    /** 拿到音频权限后要做的事。 */
-    private volatile Runnable pendingAfterAudioPerm = null;
 
     /** 打开音频库对话框。 */
     private void showAudioLibrary() {
@@ -1325,41 +1310,48 @@ public class MainActivity extends Activity {
             "删除",
             new Runnable() {
                 @Override public void run() {
-                    // 没有全盘权限 → 先申请，deleteAudioEntry 内部会记录 pendingDeleteEntry
-                    if (!hasAllFilesAccess()) {
-                        deleteAudioEntry(e, new String[1]);   // 触发权限申请
-                        return;
-                    }
-                    final String[] err = new String[1];
-                    deleteAudioEntry(e, err);
-                    if (err[0] != null) {
-                        Toast.makeText(MainActivity.this, "删除失败：" + err[0], Toast.LENGTH_LONG).show();
-                        return;
-                    }
-                    // 再确认文件是否真的没了，避免误报
-                    String mp = (e.file != null) ? e.file.getAbsolutePath() : guessRealPath(e.name);
-                    boolean gone = true;
-                    if (mp != null) {
-                        try { gone = !new File(mp).exists(); } catch (Throwable ignored) {}
-                    }
-                    if (gone) {
-                        Toast.makeText(MainActivity.this, "已删除 " + e.name, Toast.LENGTH_SHORT).show();
-                        if (onDeleted != null) onDeleted.run();
-                    }
+                    // 权限检查交给 deleteAudioEntry 统一处理；真正执行完后再验证结果
+                    deleteAudioEntry(e, new String[] { null }, new Runnable() {
+                        @Override public void run() {
+                            // 再确认文件是否真的没了，避免误报
+                            String mp = (e.file != null)
+                                ? e.file.getAbsolutePath() : guessRealPath(e.name);
+                            boolean gone = true;
+                            if (mp != null) {
+                                try { gone = !new File(mp).exists(); } catch (Throwable ignored) {}
+                            }
+                            if (gone) {
+                                Toast.makeText(MainActivity.this,
+                                    "已删除 " + e.name, Toast.LENGTH_SHORT).show();
+                                if (onDeleted != null) onDeleted.run();
+                            }
+                        }
+                    });
                 }
             });
     }
 
     /** 实际执行删除：mp3 优先走 MediaStore，再删同目录的 .ttsmap。 */
-    private void deleteAudioEntry(AudioEntry e, String[] errOut) {
-        // 检查「所有文件访问」权限。没有就引导用户去开，开完再回来删。
-        if (!hasAllFilesAccess()) {
-            pendingDeleteEntry = e;
-            requestAllFilesAccess();
-            if (errOut != null) errOut[0] = null;   // 不算失败，等用户授权
-            return;
-        }
+    /** 删除入口：确保权限后执行，成功后调用 onDone。 */
+    private void deleteAudioEntry(final AudioEntry e, final String[] errOut,
+                                  final Runnable onDone) {
+        runWithFileAccess("删除音频", new Runnable() {
+            @Override public void run() {
+                String[] err = new String[1];
+                doDeleteAudio(e, err);
+                if (err[0] != null) {
+                    if (errOut != null && errOut.length > 0) errOut[0] = err[0];
+                    Toast.makeText(MainActivity.this,
+                        "删除失败：" + err[0], Toast.LENGTH_LONG).show();
+                    return;
+                }
+                if (onDone != null) onDone.run();
+            }
+        });
+    }
 
+    /** 真正执行删除（权限已就绪）。 */
+    private void doDeleteAudio(AudioEntry e, String[] errOut) {
         boolean mp3Deleted = false;
 
         // 1. 删 mp3：优先 File API（有全盘权限时最好用），再试 MediaStore
@@ -1398,6 +1390,22 @@ public class MainActivity extends Activity {
     }
 
     /** 是否已获得「所有文件访问」权限（Android 11+）。 */
+    // ======================= 统一的文件权限 =======================
+    //
+    // App 只需要这一个权限：「所有文件访问」（MANAGE_EXTERNAL_STORAGE）。
+    // 下载、删除、音频库都走 runWithFileAccess()，各自调用一次即可。
+    //
+    // 流程：
+    //   有权限  → 立刻执行 action
+    //   没权限  → 暂存 action，跳到系统设置页，用户授权后回来自动执行
+    //   用户拒绝 → 丢弃 action，提示失败
+
+    /** 权限授予后要执行的动作。 */
+    private Runnable pendingFileAction = null;
+    /** 权限回调时用来告诉用户是哪个功能在等权限。 */
+    private String pendingFileActionHint = null;
+
+    /** 是否已获得「所有文件访问」权限（Android 11 以下视为已获得）。 */
     private boolean hasAllFilesAccess() {
         if (Build.VERSION.SDK_INT < 30) return true;
         try {
@@ -1407,26 +1415,53 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 跳转到系统设置，让用户开启「所有文件访问」。 */
-    private void requestAllFilesAccess() {
+    /**
+     * 确保有文件权限后执行 action。
+     *
+     * 这是一个统一入口，下载 / 删除 / 音频库都用它：
+     *
+     * <pre>
+     *   runWithFileAccess("下载音频", new Runnable() {
+     *       public void run() { doSave(); }
+     *   });
+     * </pre>
+     *
+     * @param hint   功能名，用于提示文案（如「下载音频」）
+     * @param action 有权限后要做的事
+     */
+    private void runWithFileAccess(String hint, Runnable action) {
+        if (hasAllFilesAccess()) {
+            action.run();
+            return;
+        }
+        pendingFileAction = action;
+        pendingFileActionHint = hint;
+        requestAllFilesAccess(hint);
+    }
+
+    /** 跳转系统设置页申请权限。 */
+    private void requestAllFilesAccess(String hint) {
+        String msg = hint == null
+            ? "需要「所有文件访问」权限，请在设置中开启后返回"
+            : ("「" + hint + "」需要「所有文件访问」权限，请开启后返回");
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
         try {
-            String hint = pendingSaveAfterPerm
-                ? "下载和删除文件需要「所有文件访问」权限，请开启后返回"
-                : "删除文件需要「所有文件访问」权限，请开启后返回";
-            Toast.makeText(this, hint, Toast.LENGTH_LONG).show();
             Intent intent = new Intent(
                 android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
             intent.setData(Uri.parse("package:" + getPackageName()));
             startActivityForResult(intent, REQUEST_ALL_FILES);
-            log("INFO", "已跳转申请所有文件访问权限");
+            log("INFO", "已跳转申请所有文件访问权限（" + hint + "）");
         } catch (Throwable t) {
             log("WARN", "跳转权限设置失败: " + t.getMessage());
+            // 退回全局列表页
             try {
                 Intent intent = new Intent(
                     android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
                 startActivityForResult(intent, REQUEST_ALL_FILES);
             } catch (Throwable t2) {
                 Toast.makeText(this, "无法打开权限设置", Toast.LENGTH_SHORT).show();
+                pendingFileAction = null;
+                pendingFileActionHint = null;
             }
         }
     }
@@ -4013,31 +4048,11 @@ public class MainActivity extends Activity {
      *   2. 如果因分区存储抛异常（FileNotFound 或权限），fallback 到 MediaStore API：
      *      ContentResolver.insert MediaStore.Downloads + openOutputStream 写进去。
      *
-     * 输出：一个完整 mp3（所有 chunk 顺序拼接），以及每段的独立 mp3。
-     */
+    /** 保存（下载）入口：确保有文件权限后执行。 */
     private void startSaveFlow() {
-        // 下载前先确保有「所有文件访问」权限：
-        //  1. 有权限 → 直接保存
-        //  2. 没权限 → 先弹系统授权页，回来后再保存
-        // 这样以后删除生成的音频（连同 .ttsmap）都不会再被拦。
-        if (Build.VERSION.SDK_INT >= 30 && !hasAllFilesAccess()) {
-            pendingSaveAfterPerm = true;
-            requestAllFilesAccess();
-            return;
-        }
-        startSaveFlowInner();
-    }
-
-    /** 保存的实际入口（权限已就绪时走这里）。 */
-    /**
-     * 保存的实际入口。
-     *
-     * 统一用「所有文件访问」权限，不再区分 Android 版本、
-     * 也不再申请 WRITE_EXTERNAL_STORAGE（Android 10+ 已失效）。
-     * 权限检查在 startSaveFlow() 里做完了，这里直接干活。
-     */
-    private void startSaveFlowInner() {
-        doSave();
+        runWithFileAccess("下载音频", new Runnable() {
+            @Override public void run() { doSave(); }
+        });
     }
 
     private void doSave() {
@@ -4239,60 +4254,19 @@ public class MainActivity extends Activity {
 
         if (requestCode == REQUEST_ALL_FILES) {
             boolean granted = hasAllFilesAccess();
-            log(granted ? "INFO" : "WARN",
-                granted ? "所有文件访问权限已开启" : "所有文件访问权限未授予");
+            final Runnable action = pendingFileAction;
+            final String hint = pendingFileActionHint;
+            pendingFileAction = null;
+            pendingFileActionHint = null;
 
-            // 情况A：这是「音频库」申请回来的
-            if (pendingAfterAudioPerm != null) {
-                final Runnable act = pendingAfterAudioPerm;
-                pendingAfterAudioPerm = null;
-                if (granted) {
-                    act.run();                  // 继续打开音频库
-                } else {
-                    Toast.makeText(this,
-                        "需要「所有文件访问」权限才能列出音频库",
-                        Toast.LENGTH_LONG).show();
-                }
-                return;
-            }
-
-            // 情况B：这是「保存前申请」回来的
-            if (pendingSaveAfterPerm) {
-                pendingSaveAfterPerm = false;
-                if (granted) {
-                    startSaveFlowInner();       // 继续保存
-                } else {
-                    Toast.makeText(this,
-                        "未授权也能下载，但之后删除需要重新申请权限",
-                        Toast.LENGTH_LONG).show();
-                    startSaveFlowInner();       // 仍然保存（MediaStore 路径不需要该权限）
-                }
-                return;
-            }
-
-            // 情况C：这是「删除前申请」回来的
-            final AudioEntry e = pendingDeleteEntry;
-            pendingDeleteEntry = null;
-            if (e == null) return;
             if (granted) {
-                final String[] err = new String[1];
-                deleteAudioEntry(e, err);
-                if (err[0] != null) {
-                    Toast.makeText(this, "删除失败：" + err[0], Toast.LENGTH_LONG).show();
-                } else {
-                    // 验证真的删了再提示
-                    String mp = (e.file != null) ? e.file.getAbsolutePath() : guessRealPath(e.name);
-                    boolean gone = true;
-                    if (mp != null) {
-                        try { gone = !new File(mp).exists(); } catch (Throwable ignored) {}
-                    }
-                    if (gone) {
-                        Toast.makeText(this, "已删除 " + e.name, Toast.LENGTH_SHORT).show();
-                        showAudioLibraryNow();
-                    }
-                }
+                log("INFO", "所有文件访问权限已开启" + (hint != null ? "（" + hint + "）" : ""));
+                if (action != null) action.run();
             } else {
-                Toast.makeText(this, "没有权限，无法删除", Toast.LENGTH_LONG).show();
+                log("WARN", "所有文件访问权限未授予" + (hint != null ? "（" + hint + "）" : ""));
+                Toast.makeText(this,
+                    hint == null ? "没有权限，操作已取消" : ("没有权限，" + hint + "已取消"),
+                    Toast.LENGTH_LONG).show();
             }
             return;
         }

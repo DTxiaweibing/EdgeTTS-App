@@ -672,7 +672,7 @@ public class MainActivity extends Activity {
 
     /** 按音色名在当前列表里找到并选中。 */
     private void applyPendingVoiceRestore() {
-        String target = pendingVoiceRestore;
+        final String target = pendingVoiceRestore;
         if (target == null) return;
         int idx = dynamicShortNames.indexOf(target);
         pendingVoiceRestore = null;
@@ -2233,20 +2233,21 @@ public class MainActivity extends Activity {
                     // 找不到再退回缓存副本旁边。这样从云端拉回并落盘后，
                     // 下次加载就能直接命中本地，不必再联网。
                     final String[] origText = new String[1];
-                    boolean mapOk = false;
-                    String lookupPath = null;
+                    String lookupPathTmp = null;
                     if (realPath != null && realPath.length() > 0) {
                         File rmf = new File(mapPathFor(realPath));
                         if (rmf.exists() && rmf.length() > 0) {
-                            lookupPath = realPath;
+                            lookupPathTmp = realPath;
                         }
                     }
-                    if (lookupPath == null) {
+                    if (lookupPathTmp == null) {
                         File cmf = new File(mapPathFor(path));
-                        if (cmf.exists() && cmf.length() > 0) lookupPath = path;
-                        else lookupPath = (realPath != null && realPath.length() > 0) ? realPath : path;
+                        if (cmf.exists() && cmf.length() > 0) lookupPathTmp = path;
+                        else lookupPathTmp = (realPath != null && realPath.length() > 0) ? realPath : path;
                     }
-                    mapOk = loadWordMap(lookupPath, origText);
+                    // 必须是 final：下面的匿名 Runnable 要读它
+                    final String lookupPath = lookupPathTmp;
+                    final boolean mapOk = loadWordMap(lookupPath, origText);
                     log("INFO", "映射表查找路径：" + mapPathFor(lookupPath)
                         + "（" + (mapOk ? "命中" : "未命中") + "）");
 

@@ -1,7 +1,6 @@
 package io.github.myapp;
 
 import android.content.Context;
-import android.content.SharedPreferences;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
@@ -32,11 +31,6 @@ class MapCloud {
     private static final String ANON =
         "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZsZnZtaHRpY2ZxcWZ3cG5ydmRnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYyNjQwMzMsImV4cCI6MjExMTg0MDAzM30.XAKMsWV6sRb4VAx6ql8VcoEFJt5WPOScetQVlSf3oDo";
 
-    private static final String PREFS = "tts_cloud";
-    private static final String K_JWT = "jwt";
-    private static final String K_UID = "uid";
-    private static final String K_EXP = "exp";
-
     /** 日志回调，由 MainActivity 注入。 */
     interface Log { void log(String level, String msg); }
     private static Log logger;
@@ -50,52 +44,15 @@ class MapCloud {
     // ======================= 登录 =======================
 
     /**
-     * 确保有一个有效的匿名 JWT。已有且未过期就直接复用。
-     * @return JWT，失败返回 null
+     * 返回用于请求的 token。
+     *
+     * 不使用匿名登录：匿名账号在清除数据/换设备后会变成新账号，
+     * 之前上传的记录就读不到了（RLS 按 uid 隔离导致）。
+     * 现在数据库策略改成对所有 anon 开放，直接用 anon key 即可，
+     * 不再依赖会变化的账号身份。
      */
     static String ensureToken(Context ctx) {
-        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        String jwt = sp.getString(K_JWT, null);
-        long exp = sp.getLong(K_EXP, 0);
-        // 提前 5 分钟续期
-        if (jwt != null && exp > System.currentTimeMillis() / 1000L + 300) {
-            return jwt;
-        }
-        try {
-            HttpResp r = post(BASE + "/auth/v1/signup", "{}", null, ANON);
-            if (r.code != 200 && r.code != 201) {
-                log("WARN", "云端登录失败 HTTP " + r.code);
-                return null;
-            }
-            String tok = jsonStr(r.body, "access_token");
-            String uid = jsonStr(r.body, "id");
-            if (tok == null) {
-                log("WARN", "云端登录没拿到 token");
-                return null;
-            }
-            long newExp = jwtExp(tok);
-            sp.edit().putString(K_JWT, tok)
-                     .putString(K_UID, uid)
-                     .putLong(K_EXP, newExp).apply();
-            log("INFO", "云端已登录（匿名），uid=" + (uid == null ? "?" : uid));
-            return tok;
-        } catch (Throwable t) {
-            log("WARN", "云端登录异常: " + t.getMessage());
-            return null;
-        }
-    }
-
-    /** 从 JWT 里读出 exp（不验签，只用来判断过期）。 */
-    private static long jwtExp(String jwt) {
-        try {
-            String[] parts = jwt.split("\\.");
-            if (parts.length < 2) return 0;
-            String payload = dec64(parts[1]);
-            String e = jsonNum(payload, "exp");
-            return e == null ? 0 : Long.parseLong(e);
-        } catch (Throwable t) {
-            return 0;
-        }
+        return ANON;
     }
 
     // ======================= 上传 =======================
@@ -364,16 +321,6 @@ class MapCloud {
             } else break;
         }
         return p > s ? json.substring(s, p) : null;
-    }
-
-    private static String dec64(String s) {
-        try {
-            byte[] d = android.util.Base64.decode(s, android.util.Base64.URL_SAFE
-                | android.util.Base64.NO_PADDING | android.util.Base64.NO_WRAP);
-            return new String(d, "UTF-8");
-        } catch (Throwable t) {
-            return "";
-        }
     }
 
     private static String trim(String s) {

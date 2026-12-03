@@ -1504,8 +1504,10 @@ public class MainActivity extends Activity {
         if (state == LOST_LOADING) {
             bodyTxt = "正在云端查找这份音频的映射表…";
         } else if (state == LOST_NOTFOUND) {
-            bodyTxt = "云端也没有这份音频的记录，暂时无法恢复原文。\n"
+            bodyTxt = "已用音频指纹在云端查过，确认没有这份音频的记录，"
+                + "暂时无法恢复原文。\n"
                 + "你可以导入对应的 txt，或者用原文字重新生成一次。";
+            btnText = "网络上也没有该音频文件";
         } else {
             bodyTxt = "本地没有这份音频的映射表，所以无法还原原文，"
                 + "也就无法精确高亮。要用音频指纹到云端找一下吗？";
@@ -1545,31 +1547,37 @@ public class MainActivity extends Activity {
             pBody, pBody + bodyTxt.length(),
             android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
 
-        // 按钮：绿色 + 下划线 + 加粗 + 居中
         if (pBtn >= 0) {
             int pEnd = pBtn + btnText.length();
-            ss.setSpan(new android.text.style.ForegroundColorSpan(0xFF2E7D32),
-                pBtn, pEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            ss.setSpan(new android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
-                pBtn, pEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            ss.setSpan(new android.text.style.UnderlineSpan(),
-                pBtn, pEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            ss.setSpan(new android.text.style.RelativeSizeSpan(1.08f),
+            ss.setSpan(new android.text.style.RelativeSizeSpan(1.05f),
                 pBtn, pEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             ss.setSpan(new android.text.style.AlignmentSpan.Standard(
                     android.text.Layout.Alignment.ALIGN_CENTER),
                 pBtn, pEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            String finalBtn = btnText;
-            ss.setSpan(new android.text.style.ClickableSpan() {
-                @Override public void onClick(View v) {
-                    if (showingLostPlaceholder) downloadMapFromCloud();
-                }
-                @Override public void updateDrawState(android.text.TextPaint tp) {
-                    tp.setColor(0xFF2E7D32);
-                    tp.setUnderlineText(true);
-                    tp.setFakeBoldText(true);
-                }
-            }, pBtn, pEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+
+            if (state == LOST_NOTFOUND) {
+                // 只是状态说明，不是按钮：灰色、不加下划线、不可点
+                ss.setSpan(new android.text.style.ForegroundColorSpan(0xFF999999),
+                    pBtn, pEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            } else {
+                // 真按钮：绿色 + 下划线 + 加粗 + 可点
+                ss.setSpan(new android.text.style.ForegroundColorSpan(0xFF2E7D32),
+                    pBtn, pEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                ss.setSpan(new android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
+                    pBtn, pEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                ss.setSpan(new android.text.style.UnderlineSpan(),
+                    pBtn, pEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                ss.setSpan(new android.text.style.ClickableSpan() {
+                    @Override public void onClick(View v) {
+                        if (showingLostPlaceholder) downloadMapFromCloud();
+                    }
+                    @Override public void updateDrawState(android.text.TextPaint tp) {
+                        tp.setColor(0xFF2E7D32);
+                        tp.setUnderlineText(true);
+                        tp.setFakeBoldText(true);
+                    }
+                }, pBtn, pEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
         }
 
         restoringSession = true;

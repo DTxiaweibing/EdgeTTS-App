@@ -241,7 +241,7 @@
                 style="@style/BtnBase"
                 android:layout_weight="1"
                 android:layout_marginStart="6dp"
-                android:text="朗读" />
+                android:text="播放" />
         </LinearLayout>
 
         <LinearLayout

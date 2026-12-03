@@ -70,7 +70,7 @@ import android.provider.MediaStore;
  *   ✓ 长文本自动分段合成（500 字/段）
  *   ✓ 顺序自动播放
  *   ✓ 停止合成/停止播放
- *   ✓ 重新播放上次结果
+ *   ✓ 播放 / 暂停 / 续播 三态按钮（普通音乐播放器逻辑）
  *   ✓ 保存全部片段为单个完整 mp3（SAF 文件选择器）
  *   ✓ 运行日志（可复制/分享）
  *
@@ -165,11 +165,25 @@ public class MainActivity extends Activity {
     /** 当前"停止"的原因 —— 用来区分停止合成/停止朗读/停止试听 */
     enum StopReason { NONE, SYNTHESIZING, PLAYING, PREVIEW }
 
+    /**
+     * 播放器按钮模式（普通音乐播放器那套）：
+     *   IDLE    → 按钮「播放」，点击从头开始播放
+     *   PLAYING → 按钮「暂停」，点击暂停
+     *   PAUSED  → 按钮「续播」，点击从暂停位置继续
+     */
+    enum PlayerState { IDLE, PLAYING, PAUSED }
+
     private final List<Chunk> chunks = new ArrayList<Chunk>();
     /** 合成失败的段号（1-based），完成后提示用户。 */
     private final List<Integer> failedSegments = new ArrayList<Integer>();
     private int currentPlayIndex = 0;
     private MediaPlayer mediaPlayer;
+    /** 播放器当前状态：决定 btnPlay 显示「播放 / 暂停 / 续播」。 */
+    private volatile PlayerState playerState = PlayerState.IDLE;
+    /** 当前 MediaPlayer 是否已完成 prepare —— 只有 prepared 后才能安全 pause()/start()。 */
+    private volatile boolean playerPrepared = false;
+    /** 最近一次 updateUiState 的忙标记（playerState 与按钮刷新时用）。 */
+    private volatile boolean uiBusy = false;
     /** 合并后的完整 mp3（合成完立刻生成，供播放/下载共用）。 */
     private File mergedAudioFile;
     /** 合并播放模式下的全局 WordBoundary：[startMs, endMs, charOffsetInFullText]，ms 是合并后绝对时间。 */
@@ -563,7 +577,7 @@ public class MainActivity extends Activity {
     private int volumePercent = 30;
     private Button btnStart;      // 开始转换
     private Button btnStop;       // 停止
-    private Button btnPlay;       // 重新播放
+    private Button btnPlay;       // 播放 / 暂停 / 续播（三态按钮）
     private Button btnSave;       // 下载产物
     private Button btnImportTxt;  // 导入 txt
     private Button btnPreview;    // 试听
@@ -3277,7 +3291,7 @@ public class MainActivity extends Activity {
 				@Override public void onClick(View v) { stopAll(); }
 			});
         btnPlay.setOnClickListener(new View.OnClickListener() {
-				@Override public void onClick(View v) { replay(); }
+				@Override public void onClick(View v) { onPlayPauseClicked(); }
 			});
         btnSave.setOnClickListener(new View.OnClickListener() {
 				@Override public void onClick(View v) { startSaveFlow(); }
@@ -3294,25 +3308,130 @@ public class MainActivity extends Activity {
     }
 
     private void updateUiState(boolean busy) {
+        uiBusy = busy;
         // 不忙的时候恢复文本框可编辑（播放中由 stopCursorFollow 单独控制）
         if (!busy && !showingLostPlaceholder) {
             boolean playing = false;
             try { playing = (mediaPlayer != null && mediaPlayer.isPlaying()); } catch (Throwable ignored) {}
-            if (!playing) {
+            if (!playing && playerState == PlayerState.IDLE) {
                 setInputEditable(true);
                 setVolumeEditable(true);
             }
         }
-        // 只要没在干活，开始按钮就能点（重新合成会覆盖旧 chunks）
-        btnStart.setEnabled(!busy);
-        btnStop.setEnabled(busy);
-        btnPlay.setEnabled(!busy && !chunks.isEmpty());
-        btnSave.setEnabled(!busy && !chunks.isEmpty());
-        btnPreview.setEnabled(!busy);
-        btnImportTxt.setEnabled(!busy);
-        spinnerVoice.setEnabled(!busy);
-        seekRate.setEnabled(!busy);
+        // 只要没在干活，开始按钮就能点（重新合成会覆盖旧 chunks）；
+        // 播放/暂停中不允许再生成，必须先停止
+        boolean playerOccupied = playerState != PlayerState.IDLE;
+        btnStart.setEnabled(!busy && playerState == PlayerState.IDLE);
+        btnStop.setEnabled(busy || playerOccupied);
+        btnSave.setEnabled(!busy && playerState == PlayerState.IDLE && !chunks.isEmpty());
+        btnPreview.setEnabled(!busy && playerState == PlayerState.IDLE);
+        btnImportTxt.setEnabled(!busy && playerState == PlayerState.IDLE);
+        spinnerVoice.setEnabled(!busy && playerState == PlayerState.IDLE);
+        seekRate.setEnabled(!busy && playerState == PlayerState.IDLE);
         btnLog.setEnabled(!busy);
+        // 播放按钮不再因「播放中」被禁用，而是按状态切文字（播放 / 暂停 / 续播）
+        refreshPlayButton();
+    }
+
+    // ======================= 播放器按钮（播放 / 暂停 / 续播） =======================
+
+    /**
+     * 「播放 / 暂停 / 续播」统一入口。
+     * 播放期间按钮保持可点，用户不必再靠「停止」来打断音频。
+     */
+    private void onPlayPauseClicked() {
+        switch (playerState) {
+            case PLAYING:
+                pausePlayback();
+                break;
+            case PAUSED:
+                resumePlayback();
+                break;
+            default:
+                replay();   // IDLE → 从头开始播放
+                break;
+        }
+    }
+
+    /** 暂停：保留 MediaPlayer 位置，按钮切到「续播」。 */
+    private void pausePlayback() {
+        MediaPlayer mp = mediaPlayer;
+        if (mp == null) {
+            // 播放器对象已经没了（被 stopAll / 出错释放），只能回到初始状态
+            setPlayerState(PlayerState.IDLE);
+            return;
+        }
+        try {
+            // prepare 完成前不能 pause；先记状态，onPrepared 里会按暂停处理（不 start）
+            if (playerPrepared) mp.pause();
+        } catch (Throwable t) {
+            log("WARN", "暂停失败: " + t.getMessage());
+        }
+        setPlayerState(PlayerState.PAUSED);
+        // 只停光标跟随，保留当前高亮，方便用户知道暂停在哪一句
+        uiHandler.removeCallbacks(cursorUpdateRunnable);
+        tvStatus.setText("已暂停 — 点「续播」继续");
+        log("INFO", "播放已暂停");
+    }
+
+    /** 续播：从暂停位置继续；播放器对象没了就从头重播。 */
+    private void resumePlayback() {
+        MediaPlayer mp = mediaPlayer;
+        if (mp == null) {
+            setPlayerState(PlayerState.IDLE);
+            startPlaybackNow();
+            return;
+        }
+        if (!playerPrepared) {
+            // 还在 prepare 中：先切回 PLAYING，onPrepared 会正常开始播放
+            setPlayerState(PlayerState.PLAYING);
+            tvStatus.setText("继续播放…");
+            log("INFO", "续播请求早于 prepare 完成，等 onPrepared 后开始");
+            return;
+        }
+        try {
+            mp.start();
+            setPlayerState(PlayerState.PLAYING);
+            startCursorFollow();
+            boolean mergedMode = (mergedAudioFile != null && mergedAudioFile.exists());
+            if (mergedMode) {
+                tvStatus.setText("朗读中");
+            } else {
+                tvStatus.setText("朗读 " + (currentPlayIndex + 1) + "/" + chunks.size());
+            }
+            log("INFO", "播放已续播");
+        } catch (Throwable t) {
+            log("WARN", "续播失败: " + t.getMessage() + "，改为从头播放");
+            setPlayerState(PlayerState.IDLE);
+            startPlaybackNow();
+        }
+    }
+
+    /** 切换播放器状态并同步按钮文字 / 可点状态。顺序播放跨段时状态保持不变。 */
+    private void setPlayerState(PlayerState s) {
+        playerState = s;
+        refreshPlayButton();
+    }
+
+    /** 按当前播放器状态刷新「播放 / 暂停 / 续播」按钮。 */
+    private void refreshPlayButton() {
+        Runnable r = new Runnable() {
+            @Override public void run() {
+                if (btnPlay == null) return;
+                switch (playerState) {
+                    case PLAYING: btnPlay.setText("暂停"); break;
+                    case PAUSED:  btnPlay.setText("续播"); break;
+                    default:      btnPlay.setText("播放"); break;
+                }
+                boolean hasAudio = !chunks.isEmpty()
+                    || (mergedAudioFile != null && mergedAudioFile.exists());
+                boolean playerOccupied = playerState != PlayerState.IDLE;
+                // 播放/暂停中始终可点（用于暂停、续播）；空闲时只有「不忙 + 有音频」才可点
+                btnPlay.setEnabled(playerOccupied || (!uiBusy && hasAudio && !previewMode));
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) r.run();
+        else uiHandler.post(r);
     }
 
     // ======================= 导入 TXT =======================
@@ -3944,13 +4063,16 @@ public class MainActivity extends Activity {
 
     private void playOne(final File file) {
         previewMode = true;
+        setPlayerState(PlayerState.IDLE);   // 试听不走播放器三态，按钮保持「播放」
         updateUiState(true);  // 试听播放期间停止按钮可点
         try {
             if (mediaPlayer != null) { try { mediaPlayer.release(); } catch (Exception ignored) {} mediaPlayer = null; }
+            playerPrepared = false;
             mediaPlayer = new MediaPlayer();
             mediaPlayer.setDataSource(file.getAbsolutePath());
             mediaPlayer.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
 					@Override public void onPrepared(MediaPlayer mp) {
+						playerPrepared = true;
 						applyVolumeToPlayer();
 						mp.start();
 						startProgress((int) mp.getDuration(), 0);
@@ -3960,6 +4082,7 @@ public class MainActivity extends Activity {
 				});
             mediaPlayer.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
 					@Override public void onCompletion(MediaPlayer mp) {
+						previewMode = false;   // 试听结束，恢复普通模式（否则之后播放不会高亮）
 						stopCursorFollow();
 						runOnUiThread(new Runnable() {
 								@Override public void run() {
@@ -4009,11 +4132,14 @@ public class MainActivity extends Activity {
     private void sequentialPlay() {
         previewMode = false;
         currentAction = StopReason.PLAYING;
+        setPlayerState(PlayerState.PLAYING);   // 跨段时状态保持 PLAYING
         updateUiState(true);  // 播放期间标记忙 → 停止按钮可点
         if (currentPlayIndex >= chunks.size()) {
             runOnUiThread(new Runnable() {
 					@Override public void run() {
 						currentAction = StopReason.NONE;
+						// 自然播放完成 → 回到初始状态，按钮变回「播放」
+						setPlayerState(PlayerState.IDLE);
 						tvStatus.setText("全部朗读完成 ✓  —  共 " + chunks.size() + " 段");
 						hideProgress();
 						updateUiState(false);
@@ -4027,21 +4153,28 @@ public class MainActivity extends Activity {
 
         try {
             if (mediaPlayer != null) { try { mediaPlayer.release(); } catch (Exception ignored) {} mediaPlayer = null; }
+            playerPrepared = false;
             mediaPlayer = new MediaPlayer();
             mediaPlayer.setDataSource(file.getAbsolutePath());
             mediaPlayer.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
 					@Override public void onPrepared(MediaPlayer mp) {
 						if (userStopped) return;
+						playerPrepared = true;
 						try {
-							if (mp == null || !mp.isPlaying()) {
+							// 准备阶段用户就点了暂停：不 start，等「续播」
+							boolean wantPaused = (playerState == PlayerState.PAUSED);
+							if (!wantPaused && (mp == null || !mp.isPlaying())) {
 								applyVolumeToPlayer();
 								mp.start();
 								highlightAndScrollChunk(chunkNow);
-								startProgress((int) mp.getDuration(), prevPlayedMs);
-								prevPlayedMs += (int) mp.getDuration();
 								startCursorFollow();
 								tvStatus.setText("朗读 " + (idx + 1) + "/" + chunks.size());
+							} else if (wantPaused) {
+								tvStatus.setText("已暂停 — 点「续播」继续");
 							}
+							// 进度累计与是否暂停无关：这一段的时长先记上，续播后进度才准
+							startProgress((int) mp.getDuration(), prevPlayedMs);
+							prevPlayedMs += (int) mp.getDuration();
 						} catch (Throwable t) {
 							log("WARN", "start 异常: " + t.getMessage());
 						}
@@ -4053,7 +4186,7 @@ public class MainActivity extends Activity {
 						if (userStopped) return;
 						if (mp == null) return;
 						currentPlayIndex++;
-						sequentialPlay();
+						sequentialPlay();   // 下一段：状态仍是 PLAYING
 					}
 				});
             mediaPlayer.setOnErrorListener(new MediaPlayer.OnErrorListener() {
@@ -4062,6 +4195,7 @@ public class MainActivity extends Activity {
 						userStopped = true;
 						runOnUiThread(new Runnable() {
 								@Override public void run() {
+									setPlayerState(PlayerState.IDLE);
 									tvStatus.setText("播放错误，已停止");
 									hideProgress();
 									updateUiState(false);
@@ -4075,6 +4209,7 @@ public class MainActivity extends Activity {
             logError("sequentialPlay", t);
             runOnUiThread(new Runnable() {
 					@Override public void run() {
+						setPlayerState(PlayerState.IDLE);
 						tvStatus.setText("播放初始化失败：" + t.getMessage());
 						hideProgress();
 						updateUiState(false);
@@ -4084,7 +4219,8 @@ public class MainActivity extends Activity {
     }
 
     private void replay() {
-        if (chunks.isEmpty()) {
+        if (chunks.isEmpty()
+            && (mergedAudioFile == null || !mergedAudioFile.exists())) {
             Toast.makeText(this, "没有可播放的音频", Toast.LENGTH_SHORT).show();
             return;
         }
@@ -4156,21 +4292,33 @@ public class MainActivity extends Activity {
             ? "mergedAudioFile=null" : mergedAudioFile.getAbsolutePath() + " 存在=" + mergedAudioFile.exists()));
         Toast.makeText(this, "音频文件已被清理，请重新从音频库选择", Toast.LENGTH_LONG).show();
         tvStatus.setText("音频文件已被清理");
+        setPlayerState(PlayerState.IDLE);
         updateUiState(false);
     }
 
     /** 播放合并好的完整 mp3（单文件，无间隔）。 */
     private void playMerged(File file) {
+        previewMode = false;
         currentAction = StopReason.PLAYING;
+        setPlayerState(PlayerState.PLAYING);   // 按钮变「暂停」
         updateUiState(true);
         try {
             if (mediaPlayer != null) { try { mediaPlayer.release(); } catch (Exception ignored) {} mediaPlayer = null; }
+            playerPrepared = false;
             mediaPlayer = new MediaPlayer();
             mediaPlayer.setDataSource(file.getAbsolutePath());
             mediaPlayer.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
                     @Override public void onPrepared(MediaPlayer mp) {
                         if (userStopped) return;
+                        playerPrepared = true;
                         applyVolumeToPlayer();
+                        // 准备阶段用户就点了暂停：不 start，等「续播」
+                        if (playerState == PlayerState.PAUSED) {
+                            startProgress((int) mp.getDuration(), 0);
+                            tvStatus.setText("已暂停 — 点「续播」继续");
+                            log("INFO", "prepare 完成时处于暂停态，等待续播");
+                            return;
+                        }
                         mp.start();
                         log("INFO", "开始播放：时长=" + mp.getDuration() + "ms，"
                             + "WordBoundary=" + mergedWordBoundaries.size() + " 个，"
@@ -4190,6 +4338,8 @@ public class MainActivity extends Activity {
                         currentAction = StopReason.NONE;
                         runOnUiThread(new Runnable() {
                                 @Override public void run() {
+                                    // 自然播放完成 → 回到初始状态，按钮变回「播放」
+                                    setPlayerState(PlayerState.IDLE);
                                     tvStatus.setText("全部朗读完成 ✓");
                                     hideProgress();
                                     updateUiState(false);
@@ -4204,6 +4354,7 @@ public class MainActivity extends Activity {
                         currentAction = StopReason.NONE;
                         runOnUiThread(new Runnable() {
                                 @Override public void run() {
+                                    setPlayerState(PlayerState.IDLE);
                                     tvStatus.setText("播放错误，已停止");
                                     hideProgress();
                                     updateUiState(false);
@@ -4215,6 +4366,7 @@ public class MainActivity extends Activity {
             mediaPlayer.prepareAsync();
         } catch (Throwable t) {
             logError("playMerged", t);
+            setPlayerState(PlayerState.IDLE);
             tvStatus.setText("播放失败：" + t.getMessage());
             updateUiState(false);
         }
@@ -4225,6 +4377,9 @@ public class MainActivity extends Activity {
 
     private void stopAll() {
         userStopped = true;          // 先标记，避免 stopCursorFollow 误判"还在播"
+        previewMode = false;
+        // 点击停止 → 播放器回到初始状态，按钮变回「播放」
+        setPlayerState(PlayerState.IDLE);
         stopCursorFollow();
         hideProgress();
         DirectEdgeTTS.cancelSynthesize();  // 立刻关 WebSocket
@@ -4239,6 +4394,7 @@ public class MainActivity extends Activity {
                 mediaPlayer = null;
             }
         } catch (Exception ignored) {}
+        playerPrepared = false;
         if (workerThread != null) { workerThread.interrupt(); workerThread = null; }
 
         // 根据当前动作，显示对应的停止提示

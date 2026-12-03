@@ -408,6 +408,16 @@ public class MainActivity extends Activity {
         runOnUiThread(new Runnable() {
             @Override public void run() {
                 try {
+                    // 占位状态特殊处理：不能禁用焦点，否则里面的按钮点不到。
+                    // 输入已经由 InputFilter 挡住了，这里只要保持"看起来不可编辑"即可。
+                    if (!editable && showingLostPlaceholder) {
+                        setupPlaceholderSpans();
+                        lockPlaceholderInput();
+                        etInput.setCursorVisible(false);
+                        String why = reason == null ? "原文丢失" : reason;
+                        log("INFO", "文本框已锁定（" + why + "）");
+                        return;
+                    }
                     if (!editable) {
                         // 收起键盘，避免用户还能在软键盘上输入
                         android.view.inputmethod.InputMethodManager imm =
@@ -686,6 +696,8 @@ public class MainActivity extends Activity {
     private volatile boolean hasExactWordMap = false;
     /** 文本框当前显示的是「原文丢失」占位提示（点它能触发操作，不参与朗读）。 */
     private volatile boolean showingLostPlaceholder = false;
+    /** 当前加载的音频在 Download/EdgeTTS/ 下的原始路径（缓存副本不算），用于写映射表。 */
+    private volatile String loadedSourcePath = null;
 
     /** 占位提示文本。 */
     private static final String TEXT_LOST_HINT = "音频原文本已丢失";
@@ -936,6 +948,22 @@ public class MainActivity extends Activity {
     }
 
     /** 按文件名拼出 Download/EdgeTTS/xxx.mp3 的绝对路径，文件存在才返回。 */
+    /**
+     * 按标准公共下载目录拼出真实路径（不检查是否存在）。
+     * 用于只有 MediaStore URI、拿不到绝对路径的场景：
+     * 映射表要写到这个位置，下次才可能被 mapPathFor() 直接命中。
+     */
+    private static String guessRealPath(String fileName) {
+        if (fileName == null || fileName.length() == 0) return null;
+        try {
+            File f = new File(new File(Environment.getExternalStoragePublicDirectory(
+                Environment.DIRECTORY_DOWNLOADS), "EdgeTTS"), fileName);
+            return f.getAbsolutePath();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     private static File guessFileInEdgeTtsDir(String fileName) {
         try {
             File f = new File(new File(Environment.getExternalStoragePublicDirectory(
@@ -1153,6 +1181,112 @@ public class MainActivity extends Activity {
         }, "EdgeTTS-scanLib").start();
     }
 
+    /**
+     * 把映射表内容写到 Download/EdgeTTS/ 下，位置和 .mp3 一致。
+     *
+     * 目标：下次加载这份音频时，mapPathFor() 能直接在本地找到它，
+     *       不需要再联网从云端拉一次。
+     *
+     * 写法参照 saveBytesToDownload（已在本机验证可用）：
+     *   1. 先试 Environment 绝对路径直接写（Android 9 及部分机型可行）
+     *   2. 不行走 MediaStore.Downloads（Android 10+ 分区存储）
+     */
+    private boolean writeMapToPublicDir(File target, String content) {
+        if (target == null || content == null) return false;
+        byte[] data;
+        try {
+            data = content.getBytes("UTF-8");
+        } catch (Throwable t) {
+            return false;
+        }
+        String fileName = target.getName();
+
+        // === 方式1：Environment 绝对路径 ===
+        try {
+            File base = Environment.getExternalStoragePublicDirectory(
+                Environment.DIRECTORY_DOWNLOADS);
+            File dir = new File(base, "EdgeTTS");
+            if (!dir.exists()) dir.mkdirs();
+            File out = new File(dir, fileName);
+            FileOutputStream fos = new FileOutputStream(out);
+            fos.write(data);
+            fos.close();
+            if (out.exists() && out.length() > 0) {
+                log("INFO", "映射表已写入本地：" + out.getAbsolutePath()
+                    + "（" + out.length() + " 字节）");
+                return true;
+            }
+        } catch (Throwable t) {
+            log("WARN", "Environment 写映射表失败：" + t.getClass().getSimpleName()
+                + " " + t.getMessage() + " — fallback MediaStore");
+        }
+
+        // === 方式2：MediaStore ===
+        try {
+            android.content.ContentValues values = new android.content.ContentValues();
+            values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, fileName);
+            values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+            if (Build.VERSION.SDK_INT >= 29) {
+                values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
+                    Environment.DIRECTORY_DOWNLOADS + "/EdgeTTS");
+                values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
+            }
+
+            android.net.Uri collection = (Build.VERSION.SDK_INT >= 29)
+                ? android.provider.MediaStore.Downloads.getContentUri(
+                    android.provider.MediaStore.VOLUME_EXTERNAL)
+                : android.provider.MediaStore.Files.getContentUri("external");
+
+            // 已存在同名就更新，否则新建
+            android.net.Uri itemUri = null;
+            if (Build.VERSION.SDK_INT >= 29) {
+                android.database.Cursor cur = getContentResolver().query(collection,
+                    new String[]{android.provider.MediaStore.MediaColumns._ID},
+                    android.provider.MediaStore.MediaColumns.DISPLAY_NAME + "=? AND "
+                        + android.provider.MediaStore.MediaColumns.RELATIVE_PATH + "=?",
+                    new String[]{fileName, Environment.DIRECTORY_DOWNLOADS + "/EdgeTTS"},
+                    null);
+                if (cur != null) {
+                    try {
+                        if (cur.moveToFirst()) {
+                            itemUri = android.content.ContentUris.withAppendedId(
+                                collection, cur.getLong(0));
+                        }
+                    } finally { cur.close(); }
+                }
+            }
+            if (itemUri == null) {
+                itemUri = getContentResolver().insert(collection, values);
+            }
+            if (itemUri == null) {
+                log("WARN", "MediaStore insert 返回 null");
+                return false;
+            }
+
+            java.io.OutputStream os = getContentResolver().openOutputStream(itemUri, "wt");
+            if (os == null) {
+                log("WARN", "MediaStore openOutputStream 返回 null");
+                return false;
+            }
+            try {
+                os.write(data);
+                os.flush();
+            } finally { os.close(); }
+
+            if (Build.VERSION.SDK_INT >= 29) {
+                android.content.ContentValues done = new android.content.ContentValues();
+                done.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0);
+                getContentResolver().update(itemUri, done, null, null);
+            }
+            log("INFO", "映射表已写入本地（MediaStore）：Download/EdgeTTS/" + fileName
+                + "（" + data.length + " 字节）");
+            return true;
+        } catch (Throwable t) {
+            log("WARN", "MediaStore 写映射表失败: " + t.getMessage());
+        }
+        return false;
+    }
+
     // ======================= 云端映射表同步 =======================
 
     private static final String PREFS_MD5 = "tts_audio_md5";
@@ -1305,7 +1439,7 @@ public class MainActivity extends Activity {
     private void loadAudioEntry(AudioEntry e) {
         try {
             if (e.file != null && e.file.exists()) {
-                loadDownloadedAudio(e.file.getAbsolutePath());
+                loadDownloadedAudio(e.file.getAbsolutePath(), e.file.getAbsolutePath());
                 return;
             }
             // 只有 MediaStore URI：先拷到缓存再用
@@ -1319,7 +1453,9 @@ public class MainActivity extends Activity {
                 int n;
                 while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
                 in.close(); out.close();
-                loadDownloadedAudio(tmp.getAbsolutePath());
+                // 缓存副本用于读取，但真实位置按标准下载目录拼出来
+                String real = guessRealPath(e.name);
+                loadDownloadedAudio(tmp.getAbsolutePath(), real);
                 return;
             }
             Toast.makeText(this, "这个文件读不到，可能已被删除", Toast.LENGTH_SHORT).show();
@@ -1351,54 +1487,149 @@ public class MainActivity extends Activity {
     private void showTextLostPlaceholder() {
         showingLostPlaceholder = true;
 
-        android.text.SpannableString ss = new android.text.SpannableString(TEXT_LOST_HINT);
+        // 整段说明直接显示在文本框里，不再弹窗。
+        // 布局：加粗标题 + 灰色正文 + 两个绿色下划线按钮（可点）
+        String titleTxt = TEXT_LOST_HINT;
+        String bodyTxt =
+            "本地没有这份音频的映射表，所以无法还原原文，也就无法精确高亮。\n"
+            + "要不要从网上下载？会先用音频指纹在云端查找，找到就自动填回原文并恢复精确高亮。\n";
+        String btnDownload = "从网上下载";
+        String btnManual   = "手动输入";
+
+        String all = titleTxt + "\n\n" + bodyTxt + "\n" + btnDownload + "      " + btnManual;
+        android.text.SpannableString ss = new android.text.SpannableString(all);
+
+        int pTitle = 0;
+        int pBody  = pTitle + titleTxt.length() + 2;          // 跳过 "\n\n"
+        int pDl    = all.indexOf(btnDownload);
+        int pMn    = all.indexOf(btnManual);
+
+        // 标题：加粗 + 主色
         ss.setSpan(new android.text.style.ForegroundColorSpan(0xFF2E7D32),
-            0, ss.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            pTitle, pTitle + titleTxt.length(),
+            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         ss.setSpan(new android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
-            0, ss.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        ss.setSpan(new android.text.style.UnderlineSpan(),
-            0, ss.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            pTitle, pTitle + titleTxt.length(),
+            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        ss.setSpan(new android.text.style.RelativeSizeSpan(1.15f),
+            pTitle, pTitle + titleTxt.length(),
+            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+
+        // 正文：灰色小字
+        ss.setSpan(new android.text.style.ForegroundColorSpan(0xFF888888),
+            pBody, pBody + bodyTxt.length(),
+            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        ss.setSpan(new android.text.style.RelativeSizeSpan(0.92f),
+            pBody, pBody + bodyTxt.length(),
+            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+
+        // 两个按钮：绿色 + 下划线 + 加粗，明显可点
+        if (pDl >= 0) {
+            ss.setSpan(new android.text.style.ForegroundColorSpan(0xFF2E7D32),
+                pDl, pDl + btnDownload.length(),
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            ss.setSpan(new android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
+                pDl, pDl + btnDownload.length(),
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            ss.setSpan(new android.text.style.UnderlineSpan(),
+                pDl, pDl + btnDownload.length(),
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            final int s1 = pDl, e1 = pDl + btnDownload.length();
+            ss.setSpan(new android.text.style.ClickableSpan() {
+                @Override public void onClick(View v) { downloadMapFromCloud(); }
+                @Override public void updateDrawState(android.text.TextPaint tp) {
+                    tp.setColor(0xFF2E7D32);
+                    tp.setUnderlineText(true);
+                    tp.setFakeBoldText(true);
+                }
+            }, s1, e1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        if (pMn >= 0) {
+            ss.setSpan(new android.text.style.ForegroundColorSpan(0xFF2E7D32),
+                pMn, pMn + btnManual.length(),
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            ss.setSpan(new android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
+                pMn, pMn + btnManual.length(),
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            ss.setSpan(new android.text.style.UnderlineSpan(),
+                pMn, pMn + btnManual.length(),
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            final int s2 = pMn, e2 = pMn + btnManual.length();
+            ss.setSpan(new android.text.style.ClickableSpan() {
+                @Override public void onClick(View v) { startManualInput(); }
+                @Override public void updateDrawState(android.text.TextPaint tp) {
+                    tp.setColor(0xFF2E7D32);
+                    tp.setUnderlineText(true);
+                    tp.setFakeBoldText(true);
+                }
+            }, s2, e2, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
 
         restoringSession = true;
         etInput.setText(ss);
         restoringSession = false;
 
+        // 关键：让 ClickableSpan 生效。EditText 默认不响应 span 点击，
+        // 必须设置 movementMethod + 可点击。
+        setupPlaceholderSpans();
+
         tvCount.setText("原文丢失");
         // 先清掉旧快照，避免锁定时拿上个文本做比对
         lockedTextSnapshot = null;
         stopCursorFollow();
-        setInputEditable(false, "原文丢失");   // 占位提示不允许直接编辑
-        // 锁定后才建立快照（内容是占位符本身，用纯文本比对）
+        // 注意：这里不再 setInputEditable(false)，否则 span 点击会被吞掉。
+        // 改为只禁止键盘输入（filter），保留可点击。
+        lockPlaceholderInput();
         lockedTextSnapshot = etInput.getText().toString();
         try { etInput.clearFocus(); etInput.scrollTo(0, 0); } catch (Throwable ignored) {}
 
-        log("WARN", "已显示占位提示：" + TEXT_LOST_HINT);
+        log("WARN", "已显示占位提示（内嵌按钮）");
+    }
+
+    /** 让文本框里的 ClickableSpan 能响应点击。 */
+    private void setupPlaceholderSpans() {
+        try {
+            etInput.setMovementMethod(android.text.method.LinkMovementMethod.getInstance());
+            etInput.setFocusable(true);
+            etInput.setFocusableInTouchMode(true);
+            etInput.setCursorVisible(false);
+            etInput.setLongClickable(false);
+            etInput.setTextIsSelectable(false);
+        } catch (Throwable t) {
+            log("WARN", "设置占位点击失败: " + t.getMessage());
+        }
     }
 
     /**
-     * 点了「音频原文本已丢失」占位提示。
-     * 现在先给个说明 + 提供恢复文本的方式；以后可以扩展成菜单。
+     * 占位状态下的输入锁：不允许改字，但保留点击。
+     * 用 InputFilter 拦截而不是 setFocusable(false)，否则 span 点不到。
      */
-    private void onTextLostPlaceholderClick() {
-        log("INFO", "点击了「原文丢失」占位提示");
-        showConfirmDialog(
-            TEXT_LOST_HINT,
-            "本地没有这份音频的映射表，所以无法还原原文，也就无法精确高亮。\n\n"
-            + "要不要从网上下载？\n"
-            + "（会先用音频指纹在云端查找，找到就自动填回原文并恢复精确高亮）",
-            "手动输入", null,
-            "从网上下载",
-            new Runnable() {
-                @Override public void run() {
-                    downloadMapFromCloud();
-                }
-            },
-            new Runnable() {
-                @Override public void run() {
-                    startManualInput();
+    private void lockPlaceholderInput() {
+        try {
+            etInput.setFilters(new android.text.InputFilter[]{
+                new android.text.InputFilter() {
+                    @Override public CharSequence filter(CharSequence src0, int start, int end,
+                                                         android.text.Spanned dest, int dstart, int dend) {
+                        // 拒绝一切用户输入
+                        return "";
+                    }
                 }
             });
+        } catch (Throwable t) {
+            log("WARN", "占位输入锁设置失败: " + t.getMessage());
+        }
     }
+
+    /** 解除占位状态的输入锁。 */
+    private void unlockPlaceholderInput() {
+        try {
+            etInput.setFilters(new android.text.InputFilter[0]);
+            etInput.setMovementMethod(android.text.method.ArrowKeyMovementMethod.getInstance());
+            etInput.setFocusableInTouchMode(true);
+            etInput.setFocusable(true);
+        } catch (Throwable ignored) {}
+    }
+
 
     /** 清空占位提示，让用户手动输入原文。 */
     private void startManualInput() {
@@ -1479,20 +1710,43 @@ public class MainActivity extends Activity {
             File work = mergedAudioFile;
             if (work == null) return;
 
-            // 1. 写本地 .ttsmap
+            // 1. 写到真实下载目录（持久），这才是"保存到本地"
+            boolean savedPermanent = false;
+            String src = loadedSourcePath;
+            if (src != null && src.toLowerCase(Locale.US).endsWith(".mp3")) {
+                String realMap = mapPathFor(src);
+                File rmf = new File(realMap);
+                boolean wrote = writeMapToPublicDir(rmf, f.mapData);
+                // MediaStore 写完可能不体现在 File.length() 上，所以两条判据都试
+                boolean exists = false;
+                try { exists = rmf.exists() && rmf.length() > 0; } catch (Throwable ignored) {}
+                if (wrote || exists) {
+                    savedPermanent = true;
+                    log("INFO", "云端映射表已保存到本地：" + realMap
+                        + (exists ? "（" + rmf.length() + " 字节）" : "（已提交 MediaStore）"));
+                } else {
+                    log("WARN", "写入下载目录失败，改存缓存：" + realMap);
+                }
+            }
+
+            // 2. 缓存副本也写一份，保证当前会话立即可用
             String mp = mapPathFor(work.getAbsolutePath());
             File mf = new File(mp);
             if (!MapCloud.writeFile(mf, f.mapData)) {
-                Toast.makeText(this, "写入本地映射表失败", Toast.LENGTH_LONG).show();
-                return;
+                if (!savedPermanent) {
+                    Toast.makeText(this, "写入本地映射表失败", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                log("WARN", "缓存副本写入失败，但下载目录已保存");
             }
-            log("INFO", "云端映射表已落地本地：" + mp);
+            log("INFO", "云端映射表已落地本地：" + mp
+                + (savedPermanent ? "（已持久化）" : "（仅缓存）"));
 
-            // 2. 重新解析映射表（会顺带把原文读进 origText）
+            // 3. 重新解析映射表（会顺带把原文读进 origText）
             final String[] origText = new String[1];
             boolean ok = loadWordMap(work.getAbsolutePath(), origText);
 
-            // 3. 填回原文
+            // 4. 填回原文
             String t = origText[0];
             if (t == null || t.length() == 0) {
                 t = f.original;
@@ -1522,7 +1776,8 @@ public class MainActivity extends Activity {
     private void clearTextLostPlaceholder() {
         if (!showingLostPlaceholder) return;
         showingLostPlaceholder = false;
-        // 不在这里解锁——如果正在播放，stopCursorFollow 会处理
+        unlockPlaceholderInput();   // 撤回 InputFilter，恢复正常编辑
+        // 不在这里解锁文本框——如果正在播放，stopCursorFollow 会处理
         boolean stillPlaying = false;
         try {
             stillPlaying = (mediaPlayer != null && mediaPlayer.isPlaying());
@@ -1907,7 +2162,8 @@ public class MainActivity extends Activity {
      * 做法：复制一份到缓存目录当 mergedAudioFile，再建占位 Chunk，
      * 这样「朗读」「下载」按钮都能正常工作。
      */
-    private void loadDownloadedAudio(final String path) {
+    /** 从音频库加载。realPath = Download/EdgeTTS 下的真实文件，可能为空（只有 cache 副本）。 */
+    private void loadDownloadedAudio(final String path, final String realPath) {
         workerThread = new Thread(new Runnable() {
             @Override public void run() {
                 runOnUiThread(new Runnable() {
@@ -1973,9 +2229,30 @@ public class MainActivity extends Activity {
                     Chunk c = new Chunk(work, text, 0);
                     chunks.add(c);
 
-                    // 读回映射表：有的话直接把文本框换成原文，高亮绝对对齐
+                    // 读回映射表：优先查真实下载目录（.ttsmap 存在那里），
+                    // 找不到再退回缓存副本旁边。这样从云端拉回并落盘后，
+                    // 下次加载就能直接命中本地，不必再联网。
                     final String[] origText = new String[1];
-                    final boolean mapOk = loadWordMap(path, origText);
+                    boolean mapOk = false;
+                    String lookupPath = null;
+                    if (realPath != null && realPath.length() > 0) {
+                        File rmf = new File(mapPathFor(realPath));
+                        if (rmf.exists() && rmf.length() > 0) {
+                            lookupPath = realPath;
+                        }
+                    }
+                    if (lookupPath == null) {
+                        File cmf = new File(mapPathFor(path));
+                        if (cmf.exists() && cmf.length() > 0) lookupPath = path;
+                        else lookupPath = (realPath != null && realPath.length() > 0) ? realPath : path;
+                    }
+                    mapOk = loadWordMap(lookupPath, origText);
+                    log("INFO", "映射表查找路径：" + mapPathFor(lookupPath)
+                        + "（" + (mapOk ? "命中" : "未命中") + "）");
+
+                    // 记住真实位置：映射表要写回这里，下次就能直接本地命中
+                    loadedSourcePath = (realPath != null && realPath.length() > 0)
+                        ? realPath : path;
 
                     // 加载完立刻确认文件真的能用，避免"复制成功但被删"这类问题拖到点播放才暴露
                     if (!work.exists() || work.length() <= 0) {
@@ -2162,22 +2439,7 @@ public class MainActivity extends Activity {
     private void bindViews() {
         etInput       = (EditText) findViewById(R.id.etInput);
         // 占位提示状态下的点击响应（以后可以在这里挂功能）
-        etInput.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                if (!showingLostPlaceholder) return;
-                // 播放中不允许点开占位提示去改文本
-                boolean playing = false;
-                try {
-                    playing = (mediaPlayer != null && mediaPlayer.isPlaying());
-                } catch (Throwable ignored) {}
-                if (playing) {
-                    Toast.makeText(MainActivity.this,
-                        "播放中不能修改文本，请先停止播放", Toast.LENGTH_SHORT).show();
-                    return;
-                }
-                onTextLostPlaceholderClick();
-            }
-        });
+
         tvCount       = (TextView) findViewById(R.id.tvCount);
         spinnerVoice  = (Spinner)  findViewById(R.id.spinnerVoice);
         tvVoiceInfo   = (TextView) findViewById(R.id.tvVoiceInfo);
@@ -3043,7 +3305,7 @@ public class MainActivity extends Activity {
                         Toast.LENGTH_LONG).show();
                 }
             });
-            loadDownloadedAudio(reusable);
+            loadDownloadedAudio(reusable, reusable);   // reusable 就是真实下载路径
             return;
         }
 

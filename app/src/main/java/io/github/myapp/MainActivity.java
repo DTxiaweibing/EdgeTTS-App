@@ -1354,8 +1354,19 @@ public class MainActivity extends Activity {
     private void doDeleteAudio(AudioEntry e, String[] errOut) {
         boolean mp3Deleted = false;
 
+        // 关键：必须在删文件之前把指纹算出来并缓存。
+        // 删完之后再算，文件已经不在了，算不出 MD5，云端记录就删不掉。
+        String mp3PathForMd5 = (e.file != null) ? e.file.getAbsolutePath() : e.absPath();
+        if (mp3PathForMd5 == null) mp3PathForMd5 = guessRealPath(e.name);
+        final String md5Before = audioMd5Of(mp3PathForMd5);
+        if (md5Before != null) {
+            log("INFO", "删除前已记录音频指纹：" + md5Before);
+        } else {
+            log("WARN", "删除前拿不到音频指纹，云端记录可能删不掉");
+        }
+
         // 1. 删 mp3：优先 File API（有全盘权限时最好用），再试 MediaStore
-        String mp3Path = (e.file != null) ? e.file.getAbsolutePath() : e.absPath();
+        String mp3Path = mp3PathForMd5;
         if (mp3Path != null) {
             File f = new File(mp3Path);
             try {
@@ -1384,8 +1395,8 @@ public class MainActivity extends Activity {
             return;
         }
 
-        // 2. 删配套的 .ttsmap + 云端记录
-        deleteAuxFiles(e);
+        // 2. 删配套的 .ttsmap + 云端记录（用删除前算好的指纹）
+        deleteAuxFiles(e, md5Before);
         log("INFO", "音频已删除：" + e.name);
     }
 
@@ -1467,7 +1478,11 @@ public class MainActivity extends Activity {
     }
 
     /** 删除 mp3 配套的 .ttsmap 和云端记录（mp3 本体已删）。 */
-    private void deleteAuxFiles(AudioEntry e) {
+    /**
+     * 删除 mp3 配套的 .ttsmap 和云端记录。
+     * @param knownMd5 删除 mp3 之前算好的指纹（文件删了就再也算不出来了）
+     */
+    private void deleteAuxFiles(AudioEntry e, final String knownMd5) {
         // 拼出真实路径：file 优先，其次按标准下载目录拼
         String mp = null;
         if (e.file != null) mp = e.file.getAbsolutePath();
@@ -1484,14 +1499,18 @@ public class MainActivity extends Activity {
                 (ok ? "映射表已删除：" : "映射表未能删除（可能不存在）：") + mf.getAbsolutePath());
         }
 
-        // 删云端
-        final String md5 = (mp != null) ? audioMd5Of(mp) : null;
-        if (md5 != null) {
+        // 删云端：用传入的指纹，绝不在这里重新计算（文件已经删了）
+        if (knownMd5 != null) {
             new Thread(new Runnable() {
                 @Override public void run() {
-                    MapCloud.delete(MainActivity.this, md5, true);
+                    boolean ok = MapCloud.delete(MainActivity.this, knownMd5, true);
+                    log(ok ? "INFO" : "WARN",
+                        ok ? "云端记录已删除：" + knownMd5
+                           : "云端记录删除失败：" + knownMd5);
                 }
             }, "tts-cloud-delete").start();
+        } else {
+            log("WARN", "没有音频指纹，跳过云端删除");
         }
     }
 

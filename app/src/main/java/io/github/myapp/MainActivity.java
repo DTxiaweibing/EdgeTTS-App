@@ -1526,6 +1526,14 @@ public class MainActivity extends Activity {
         }, "tts-del-check").start();
     }
 
+    /** 停止删除检查动画。 */
+    private void stopDeleteCheckAnimation() {
+        if (animRunnable != null) {
+            animHandler.removeCallbacks(animRunnable);
+            animRunnable = null;
+        }
+    }
+
     /** 实际执行删除：mp3 优先走 MediaStore，再删同目录的 .ttsmap。 */
     /** 删除入口：确保权限后执行，成功后调用 onDone。 */
     private void deleteAudioEntry(final AudioEntry e, final String[] errOut,

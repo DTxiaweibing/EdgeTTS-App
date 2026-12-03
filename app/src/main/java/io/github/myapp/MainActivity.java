@@ -145,7 +145,6 @@ public class MainActivity extends Activity {
     };;;
 
     private static final int REQUEST_OPEN_DOCUMENT  = 1002;
-    private static final int REQUEST_AUDIO_PERM    = 2002;
     private static final int REQUEST_ALL_FILES      = 2004;
 
     /** 等待系统删除确认的条目（MediaStore 会弹系统确认框）。 */
@@ -1027,30 +1026,16 @@ public class MainActivity extends Activity {
     }
 
     /** 音频库需要的权限（Android 13+ 是 READ_MEDIA_AUDIO，更早是 READ_EXTERNAL_STORAGE）。 */
-    private String audioPermissionName() {
-        if (Build.VERSION.SDK_INT >= 33) return android.Manifest.permission.READ_MEDIA_AUDIO;
-        return android.Manifest.permission.READ_EXTERNAL_STORAGE;
-    }
-
     /** 打开音频库前检查权限。 */
     private void ensureAudioPermissionThen(Runnable action) {
-        // 已有「所有文件访问」权限时，什么都能读，不必再申请媒体权限。
-        // 这样用户只需要授权一次，音频库和下载/删除共用同一个权限。
+        // 音频库和下载/删除共用同一个权限：所有文件访问。
+        // 不再申请 READ_MEDIA_AUDIO，避免用户被要求授权两次。
         if (hasAllFilesAccess()) {
             action.run();
             return;
         }
-        if (Build.VERSION.SDK_INT >= 33) {
-            String p = audioPermissionName();
-            if (checkSelfPermission(p) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                action.run();
-            } else {
-                pendingAfterAudioPerm = action;
-                requestPermissions(new String[]{p}, REQUEST_AUDIO_PERM);
-            }
-            return;
-        }
-        action.run();
+        pendingAfterAudioPerm = action;
+        requestAllFilesAccess();
     }
 
     /** 拿到音频权限后要做的事。 */
@@ -4055,22 +4040,6 @@ public class MainActivity extends Activity {
         doSave();
     }
 
-    @Override
-    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == REQUEST_AUDIO_PERM) {
-            Runnable next = pendingAfterAudioPerm;
-            pendingAfterAudioPerm = null;
-            if (grantResults.length > 0 && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                if (next != null) next.run();
-            } else {
-                Toast.makeText(this, "没有音频读取权限，音频库可能显示不全", Toast.LENGTH_LONG).show();
-                // 还是试一下，部分机型不给权限也能通过 MediaStore 查到
-                if (next != null) next.run();
-            }
-        }
-    }
-
     private void doSave() {
         if (chunks.isEmpty()) { Toast.makeText(this, "没有可保存的结果", Toast.LENGTH_SHORT).show(); return; }
 
@@ -4273,7 +4242,21 @@ public class MainActivity extends Activity {
             log(granted ? "INFO" : "WARN",
                 granted ? "所有文件访问权限已开启" : "所有文件访问权限未授予");
 
-            // 情况A：这是「保存前申请」回来的
+            // 情况A：这是「音频库」申请回来的
+            if (pendingAfterAudioPerm != null) {
+                final Runnable act = pendingAfterAudioPerm;
+                pendingAfterAudioPerm = null;
+                if (granted) {
+                    act.run();                  // 继续打开音频库
+                } else {
+                    Toast.makeText(this,
+                        "需要「所有文件访问」权限才能列出音频库",
+                        Toast.LENGTH_LONG).show();
+                }
+                return;
+            }
+
+            // 情况B：这是「保存前申请」回来的
             if (pendingSaveAfterPerm) {
                 pendingSaveAfterPerm = false;
                 if (granted) {
@@ -4287,7 +4270,7 @@ public class MainActivity extends Activity {
                 return;
             }
 
-            // 情况B：这是「删除前申请」回来的
+            // 情况C：这是「删除前申请」回来的
             final AudioEntry e = pendingDeleteEntry;
             pendingDeleteEntry = null;
             if (e == null) return;

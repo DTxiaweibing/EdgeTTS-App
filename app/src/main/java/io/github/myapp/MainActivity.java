@@ -145,7 +145,6 @@ public class MainActivity extends Activity {
     };;;
 
     private static final int REQUEST_OPEN_DOCUMENT  = 1002;
-    private static final int REQUEST_STORAGE_PERM  = 2001;
     private static final int REQUEST_AUDIO_PERM    = 2002;
     private static final int REQUEST_ALL_FILES      = 2004;
 
@@ -1035,6 +1034,12 @@ public class MainActivity extends Activity {
 
     /** 打开音频库前检查权限。 */
     private void ensureAudioPermissionThen(Runnable action) {
+        // 已有「所有文件访问」权限时，什么都能读，不必再申请媒体权限。
+        // 这样用户只需要授权一次，音频库和下载/删除共用同一个权限。
+        if (hasAllFilesAccess()) {
+            action.run();
+            return;
+        }
         if (Build.VERSION.SDK_INT >= 33) {
             String p = audioPermissionName();
             if (checkSelfPermission(p) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
@@ -1045,7 +1050,6 @@ public class MainActivity extends Activity {
             }
             return;
         }
-        // Android 12 及以下：READ / WRITE 一般已经拿到，直接进
         action.run();
     }
 
@@ -4040,33 +4044,21 @@ public class MainActivity extends Activity {
     }
 
     /** 保存的实际入口（权限已就绪时走这里）。 */
+    /**
+     * 保存的实际入口。
+     *
+     * 统一用「所有文件访问」权限，不再区分 Android 版本、
+     * 也不再申请 WRITE_EXTERNAL_STORAGE（Android 10+ 已失效）。
+     * 权限检查在 startSaveFlow() 里做完了，这里直接干活。
+     */
     private void startSaveFlowInner() {
-        // Android 10+ (API 30+) 走 MediaStore 自动免权限
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            doSave();
-            return;
-        }
-        // Android 6–9 (API 23–29) 需要 WRITE_EXTERNAL_STORAGE 运行时申请
-        if (checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
-			== android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            doSave();
-        } else {
-            Toast.makeText(this, "请允许存储权限后重试", Toast.LENGTH_SHORT).show();
-            requestPermissions(new String[]{android.Manifest.permission.WRITE_EXTERNAL_STORAGE},
-							   REQUEST_STORAGE_PERM);
-        }
+        doSave();
     }
 
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == REQUEST_STORAGE_PERM) {
-            if (grantResults.length > 0 && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                doSave();
-            } else {
-                Toast.makeText(this, "未获得存储权限，无法保存", Toast.LENGTH_SHORT).show();
-            }
-        } else if (requestCode == REQUEST_AUDIO_PERM) {
+        if (requestCode == REQUEST_AUDIO_PERM) {
             Runnable next = pendingAfterAudioPerm;
             pendingAfterAudioPerm = null;
             if (grantResults.length > 0 && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {

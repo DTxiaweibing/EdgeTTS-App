@@ -1299,6 +1299,7 @@ public class MainActivity extends Activity {
 
     /**
      * 弹出「删除这个音频」确认框，确认后删 mp3 + 同名 .ttsmap。
+     * 整个过程在同一个对话框内完成：先显示检查中动画，查完后替换为结果。
      */
     private void confirmDeleteAudio(final AudioEntry e, final Runnable onDeleted) {
         // 防重复点击：如果正在检查，直接忽略
@@ -1308,22 +1309,116 @@ public class MainActivity extends Activity {
         }
         checkingDelete = true;
 
-        // 先检查三样东西各在不在，再弹窗告诉用户「到底能删什么」。
-        //   ① 本地 mp3
-        //   ② 本地 .ttsmap
-        //   ③ 云端记录（仅供参考，本地无文件时不独立删除云端记录）
         final String mp = (e.file != null) ? e.file.getAbsolutePath() : guessRealPath(e.name);
-
-        // 本地两项可以立刻判断
         final boolean mp3Exists = (mp != null) && new File(mp).exists();
         final File mapFile = (mp != null) ? new File(mapPathFor(mp)) : null;
         final boolean mapExists = (mapFile != null) && mapFile.exists();
         final long mapSize = mapExists ? mapFile.length() : 0;
 
-        // 启动检查动画，避免用户以为卡住了
-        startDeleteCheckAnimation();
-        tvStatus.setText("正在检查文件…");
+        final float dens = getResources().getDisplayMetrics().density;
 
+        // 创建对话框：先显示加载态
+        final android.app.Dialog dialog = new android.app.Dialog(this);
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundResource(R.drawable.bg_dialog);
+        root.setPadding(0, (int)(16*dens), 0, 0);
+
+        // 标题
+        final TextView tvTitle = new TextView(this);
+        tvTitle.setText("正在检查文件");
+        tvTitle.setTextSize(16);
+        tvTitle.setTypeface(null, android.graphics.Typeface.BOLD);
+        tvTitle.setTextColor(getResources().getColor(R.color.textMain));
+        tvTitle.setPadding((int)(18*dens), 0, (int)(18*dens), (int)(10*dens));
+        root.addView(tvTitle);
+
+        // 分隔线
+        View l1 = new View(this);
+        l1.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 1));
+        l1.setBackgroundColor(getResources().getColor(R.color.divider));
+        root.addView(l1);
+
+        // 正文（先显示动态省略号）
+        final TextView tvMsg = new TextView(this);
+        tvMsg.setText("正在检查文件");
+        tvMsg.setTextSize(13);
+        tvMsg.setTextColor(getResources().getColor(R.color.textSub));
+        tvMsg.setLineSpacing(0, 1.3f);
+        tvMsg.setPadding((int)(18*dens), (int)(14*dens), (int)(18*dens), (int)(16*dens));
+        root.addView(tvMsg);
+
+        // 分隔线
+        View l2 = new View(this);
+        l2.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 1));
+        l2.setBackgroundColor(getResources().getColor(R.color.divider));
+        root.addView(l2);
+
+        // 按钮行（加载态先隐藏）
+        final LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setVisibility(View.GONE);
+        root.addView(btnRow);
+
+        final TextView tvCancel = new TextView(this);
+        tvCancel.setText("取消");
+        tvCancel.setTextSize(15);
+        tvCancel.setGravity(android.view.Gravity.CENTER);
+        tvCancel.setTextColor(getResources().getColor(R.color.textSub));
+        tvCancel.setPadding(0, (int)(14*dens), 0, (int)(14*dens));
+        tvCancel.setBackgroundResource(R.drawable.bg_dialog_item);
+        tvCancel.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        tvCancel.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                checkingDelete = false;
+                stopDeleteCheckAnimation();
+                dialog.dismiss();
+            }
+        });
+        btnRow.addView(tvCancel);
+
+        final View vLine = new View(this);
+        vLine.setLayoutParams(new LinearLayout.LayoutParams(1, LinearLayout.LayoutParams.MATCH_PARENT));
+        vLine.setBackgroundColor(getResources().getColor(R.color.divider));
+        btnRow.addView(vLine);
+
+        final TextView tvOk = new TextView(this);
+        tvOk.setText("删除");
+        tvOk.setTextSize(15);
+        tvOk.setGravity(android.view.Gravity.CENTER);
+        tvOk.setTextColor(0xFF2E7D32);
+        tvOk.setPadding(0, (int)(14*dens), 0, (int)(14*dens));
+        tvOk.setBackgroundResource(R.drawable.bg_dialog_item);
+        tvOk.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        btnRow.addView(tvOk);
+
+        dialog.setContentView(root);
+        dialog.setCanceledOnTouchOutside(true);
+        android.view.Window win = dialog.getWindow();
+        if (win != null) {
+            win.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0x00000000));
+            int w = (int) (getResources().getDisplayMetrics().widthPixels * 0.82f);
+            win.setLayout(w, android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        dialog.show();
+
+        // 启动省略号动画（在对话框内闪烁）
+        final int[] step = {0};
+        animRunnable = new Runnable() {
+            @Override public void run() {
+                if (!checkingDelete) { stopDeleteCheckAnimation(); return; }
+                step[0] = (step[0] + 1) % ANIM_DOTS.length;
+                tvMsg.setText("正在检查文件" + ANIM_DOTS[step[0]]);
+                animHandler.postDelayed(this, 400);
+            }
+        };
+        animHandler.post(animRunnable);
+
+        // 后台线程检查文件
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
@@ -1337,9 +1432,83 @@ public class MainActivity extends Activity {
                         @Override public void run() {
                             checkingDelete = false;
                             stopDeleteCheckAnimation();
-                            tvStatus.setText("");
-                            showDeleteCheckDialog(e, onDeleted, mp,
-                                mp3Exists, mapExists, mapSize, md5, cloudExists);
+
+                            // 更新标题
+                            tvTitle.setText("检查到的文件");
+
+                            // 构建结果文本
+                            StringBuilder sb = new StringBuilder();
+                            sb.append("检查到的文件：\n\n");
+                            sb.append(mp3Exists ? "  ✓ " : "  ✗ ");
+                            sb.append("本地音频  ").append(e.name);
+                            if (mp3Exists && e.size > 0)
+                                sb.append("（").append(humanSize(e.size)).append("）");
+                            if (!mp3Exists) sb.append("（已不存在）");
+                            sb.append("\n");
+                            sb.append(mapExists ? "  ✓ " : "  ✗ ");
+                            sb.append("本地映射表  .ttsmap");
+                            if (mapExists)
+                                sb.append("（").append(humanSize(mapSize)).append("）");
+                            else sb.append("（已不存在）");
+                            sb.append("\n");
+                            sb.append(cloudExists ? "  ✓ " : "  ✗ ");
+                            sb.append("云端映射表");
+                            if (!cloudExists) sb.append("（已不存在）");
+                            sb.append("\n");
+
+                            // 只有本地文件（mp3 或 .ttsmap）才允许删除
+                            final boolean canDeleteLocal = mp3Exists || mapExists;
+                            if (!canDeleteLocal) {
+                                sb.append("\n本地文件已不存在，没有可删除的内容。");
+                                sb.append("\n（云端记录仅供查看，本地无文件时不会独立删除云端记录。）");
+                            } else {
+                                sb.append("\n以上打勾的本地项目会被删除，连同云端记录一并清理，此操作不可恢复。");
+                            }
+
+                            tvMsg.setText(sb.toString());
+                            btnRow.setVisibility(View.VISIBLE);
+
+                            if (!canDeleteLocal) {
+                                // 本地都没了，只给「知道了」
+                                tvCancel.setText("知道了");
+                                tvOk.setVisibility(View.GONE);
+                                vLine.setVisibility(View.GONE);
+                                tvCancel.setOnClickListener(new View.OnClickListener() {
+                                    @Override public void onClick(View v) {
+                                        dialog.dismiss();
+                                    }
+                                });
+                            } else {
+                                // 有本地文件，显示「取消」+「删除」
+                                tvCancel.setText("取消");
+                                tvOk.setVisibility(View.VISIBLE);
+                                vLine.setVisibility(View.VISIBLE);
+                                tvCancel.setOnClickListener(new View.OnClickListener() {
+                                    @Override public void onClick(View v) {
+                                        dialog.dismiss();
+                                    }
+                                });
+                                tvOk.setOnClickListener(new View.OnClickListener() {
+                                    @Override public void onClick(View v) {
+                                        dialog.dismiss();
+                                        deleteAudioEntry(e, new String[] { null }, new Runnable() {
+                                            @Override public void run() {
+                                                String p = (e.file != null)
+                                                    ? e.file.getAbsolutePath() : guessRealPath(e.name);
+                                                boolean gone = true;
+                                                if (p != null) {
+                                                    try { gone = !new File(p).exists(); } catch (Throwable ignored) {}
+                                                }
+                                                if (gone) {
+                                                    Toast.makeText(MainActivity.this,
+                                                        "已删除 " + e.name, Toast.LENGTH_SHORT).show();
+                                                    if (onDeleted != null) onDeleted.run();
+                                                }
+                                            }
+                                        });
+                                    }
+                                });
+                            }
                         }
                     });
                 } catch (Throwable t) {
@@ -1347,7 +1516,7 @@ public class MainActivity extends Activity {
                         @Override public void run() {
                             checkingDelete = false;
                             stopDeleteCheckAnimation();
-                            tvStatus.setText("");
+                            dialog.dismiss();
                             Toast.makeText(MainActivity.this,
                                 "检查失败：" + t.getMessage(), Toast.LENGTH_SHORT).show();
                         }
@@ -1355,106 +1524,6 @@ public class MainActivity extends Activity {
                 }
             }
         }, "tts-del-check").start();
-    }
-
-    /** 启动删除检查动画：进度条转动 + 省略号闪烁。 */
-    private void startDeleteCheckAnimation() {
-        stopDeleteCheckAnimation();
-        try {
-            progressBar.setVisibility(View.VISIBLE);
-            progressBar.setIndeterminate(true);
-            tvTime.setVisibility(View.VISIBLE);
-            tvTime.setText("检查中");
-        } catch (Throwable ignored) {}
-
-        animRunnable = new Runnable() {
-            int step = 0;
-            @Override public void run() {
-                if (!checkingDelete) { stopDeleteCheckAnimation(); return; }
-                step = (step + 1) % ANIM_DOTS.length;
-                String dots = ANIM_DOTS[step];
-                tvTime.setText("检查中" + dots);
-                animHandler.postDelayed(this, 400);
-            }
-        };
-        animHandler.post(animRunnable);
-    }
-
-    /** 停止删除检查动画。 */
-    private void stopDeleteCheckAnimation() {
-        try {
-            progressBar.setIndeterminate(false);
-            progressBar.setVisibility(View.GONE);
-            tvTime.setVisibility(View.GONE);
-        } catch (Throwable ignored) {}
-    }
-
-    /** 显示「检查结果 + 确认删除」弹窗。 */
-    private void showDeleteCheckDialog(final AudioEntry e, final Runnable onDeleted,
-                                       final String mpPath,
-                                       boolean mp3Exists, boolean mapExists, long mapSize,
-                                       final String md5, boolean cloudExists) {
-        StringBuilder sb = new StringBuilder();
-        sb.append("检查到的文件：\n\n");
-
-        sb.append(mp3Exists ? "  ✓ " : "  ✗ ");
-        sb.append("本地音频  ").append(e.name);
-        if (mp3Exists && e.size > 0) sb.append("（").append(humanSize(e.size)).append("）");
-        if (!mp3Exists) sb.append("（已不存在）");
-        sb.append("\n");
-
-        sb.append(mapExists ? "  ✓ " : "  ✗ ");
-        sb.append("本地映射表  .ttsmap");
-        if (mapExists) sb.append("（").append(humanSize(mapSize)).append("）");
-        else sb.append("（已不存在）");
-        sb.append("\n");
-
-        sb.append(cloudExists ? "  ✓ " : "  ✗ ");
-        sb.append("云端映射表");
-        if (!cloudExists) sb.append("（已不存在）");
-        sb.append("\n");
-
-        // 只有本地文件（mp3 或 .ttsmap）才允许删除；云端记录只做参考显示
-        boolean canDeleteLocal = mp3Exists || mapExists;
-        if (!canDeleteLocal) {
-            sb.append("\n本地文件已不存在，没有可删除的内容。");
-            sb.append("\n（云端记录仅供查看，本地无文件时不会独立删除云端记录。）");
-        } else {
-            sb.append("\n以上打勾的本地项目会被删除，连同云端记录一并清理，此操作不可恢复。");
-        }
-
-        if (!canDeleteLocal) {
-            // 本地都没了，不给「删除」按钮，避免误导
-            showConfirmDialog("没有可删除的内容", sb.toString(),
-                "知道了", null);
-            return;
-        }
-
-        showConfirmDialog(
-            "确认删除？",
-            sb.toString(),
-            "取消", null,
-            "删除",
-            new Runnable() {
-                @Override public void run() {
-                    // 有待删的本地文件 → 走正常删除流程（里面会顺带删除云端记录）
-                    deleteAudioEntry(e, new String[] { null }, new Runnable() {
-                        @Override public void run() {
-                            String p = (e.file != null)
-                                ? e.file.getAbsolutePath() : guessRealPath(e.name);
-                            boolean gone = true;
-                            if (p != null) {
-                                try { gone = !new File(p).exists(); } catch (Throwable ignored) {}
-                            }
-                            if (gone) {
-                                Toast.makeText(MainActivity.this,
-                                    "已删除 " + e.name, Toast.LENGTH_SHORT).show();
-                                if (onDeleted != null) onDeleted.run();
-                            }
-                        }
-                    });
-                }
-            });
     }
 
     /** 实际执行删除：mp3 优先走 MediaStore，再删同目录的 .ttsmap。 */
@@ -2185,7 +2254,7 @@ public class MainActivity extends Activity {
         btnRow.addView(tvCancel);
 
         // 竖分隔线
-        View vLine = new View(this);
+        final View vLine = new View(this);
         vLine.setLayoutParams(new LinearLayout.LayoutParams(1, LinearLayout.LayoutParams.MATCH_PARENT));
         vLine.setBackgroundColor(getResources().getColor(R.color.divider));
         btnRow.addView(vLine);

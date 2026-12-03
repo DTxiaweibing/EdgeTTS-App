@@ -131,6 +131,32 @@ class MapCloud {
         }
     }
 
+    // ======================= 存在性查询 =======================
+
+    /**
+     * 只判断云端有没有这条记录，不下载 map_data（省流量）。
+     * @return true=有，false=没有；网络异常也返回 false
+     */
+    static boolean exists(Context ctx, String audioMd5) {
+        if (audioMd5 == null || audioMd5.length() == 0) return false;
+        String tok = ensureToken(ctx);
+        if (tok == null) return false;
+        try {
+            // 只 select map_data 的长度，避免把 41KB 内容拉下来
+            String q = BASE + "/rest/v1/tts_maps?audio_md5=eq."
+                + URLEncoder.encode(audioMd5, "UTF-8") + "&select=id&limit=1";
+            HttpResp r = get(q, tok, ANON);
+            if (r.code != 200) {
+                log("WARN", "查云端是否存在失败 HTTP " + r.code);
+                return false;
+            }
+            return r.body != null && !r.body.trim().equals("[]");
+        } catch (Throwable t) {
+            log("WARN", "查云端是否存在异常: " + t.getMessage());
+            return false;
+        }
+    }
+
     // ======================= 删除 =======================
 
     /** 删除云端记录。 */

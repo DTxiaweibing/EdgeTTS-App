@@ -623,10 +623,16 @@ public class MainActivity extends Activity {
             e.putInt(K_VOLUME, volumePercent);
             e.putString(K_VOICE, getSelectedShortName());
             e.putInt(K_SEG_COUNT, chunks.size());
+            // 导入的文件名和快照必须一起存：
+            // 不存的话，重启后 importedFileName 变 null，再生成就会改用时间戳命名，
+            // 于是同一份内容产生两个 mp3（一个原名、一个时间戳名）。
+            e.putString(K_IMPORT_NAME, importedFileName);
+            e.putString(K_IMPORT_SNAPSHOT, importedTextSnapshot);
             e.apply();
             log("INFO", "会话已保存：文本 " + text.length() + " 字，语速 "
                 + ratePercent + "%，音色 " + getSelectedShortName()
-                + "，已生成 " + chunks.size() + " 段");
+                + "，已生成 " + chunks.size() + " 段"
+                + "，导入名=" + (importedFileName == null ? "无" : importedFileName));
         } catch (Throwable t) {
             log("WARN", "保存会话失败: " + t.getMessage());
         }
@@ -660,6 +666,17 @@ public class MainActivity extends Activity {
 
             // 音色（列表异步加载完再选）
             pendingVoiceRestore = voice;
+
+            // 导入文件名与快照：重启后也要记得这份文本是从哪个 txt 来的，
+            // 这样再生成时才能沿用原名，而不是退回时间戳。
+            final String importName = sp.getString(K_IMPORT_NAME, null);
+            final String importSnapshot = sp.getString(K_IMPORT_SNAPSHOT, null);
+            importedFileName = importName;
+            importedTextSnapshot = importSnapshot;
+            if (importName != null) {
+                log("INFO", "已恢复导入记录：源文件 " + importName + ".txt，快照 "
+                    + (importSnapshot == null ? "缺失" : importSnapshot.length() + " 字"));
+            }
 
             // 文本
             if (text != null && text.length() > 0) {
@@ -758,19 +775,465 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) {}
     }
 
+    /** 构建文本指纹：与 textHash 一致，单独包一层便于阅读。 */
+    private String importKeyOf(String text) {
+        if (text == null) return null;
+        return textHash(text);
+    }
+
     /**
-     * 检查有没有可复用的已下载 mp3。
-     * 返回路径表示可复用（配置完全一致且文件还在），null 表示需要重新生成。
+     * 记录一次导入：文本指纹 → 标题（导入的 txt 文件名，不含后缀）。
+     *
+     * 只增不删。这样即便中途加载了别的音频、或文本改来改去，
+     * 只要文本重新变成某一版导入过的原文，就能立刻认出该叫什么名字。
+     * 上限 IMPORT_MAP_MAX 条，超出时按插入顺序淘汰最早的。
      */
-    private String findReusableDownload(String text) {
-        if (lastDownloadedPath == null || lastDownloadedSignature == null) return null;
-        if (!buildSignature(text).equals(lastDownloadedSignature)) {
-            log("INFO", "配置已变（文本/音色/语速/音量），不复用旧文件");
-            return null;
+    private void rememberImport(String title, String text) {
+        if (title == null || title.isEmpty() || text == null || text.trim().isEmpty()) return;
+        final String key = importKeyOf(text);
+        if (key == null) return;
+        try {
+            SharedPreferences sp = getSharedPreferences(PREFS_IMPORT_MAP, MODE_PRIVATE);
+            String existing = sp.getString(key, null);
+            if (!title.equals(existing)) {
+                SharedPreferences.Editor e = sp.edit();
+                e.putString(key, title);
+                // 记下插入顺序，用于超限淘汰
+                String order = sp.getString(KEY_IMPORT_ORDER, "");
+                if (order.indexOf(key) < 0) {
+                    order = order.length() == 0 ? key : (order + "," + key);
+                    // 超过上限就把最老的砍掉
+                    String[] parts = order.split(",");
+                    if (parts.length > IMPORT_MAP_MAX) {
+                        StringBuilder nb = new StringBuilder();
+                        int drop = parts.length - IMPORT_MAP_MAX;
+                        for (int i = 0; i < parts.length; i++) {
+                            if (i < drop) { e.remove(parts[i]); continue; }
+                            if (nb.length() > 0) nb.append(',');
+                            nb.append(parts[i]);
+                        }
+                        order = nb.toString();
+                    }
+                    e.putString(KEY_IMPORT_ORDER, order);
+                }
+                e.apply();
+                log("INFO", "已登记导入标题：" + title + " ← 文本指纹 " + key.substring(0, 8));
+            }
+            // 同步更新「当前导入」状态
+            importedFileName = title;
+            importedTextSnapshot = text;
+        } catch (Throwable t) {
+            log("WARN", "登记导入标题失败: " + t.getMessage());
         }
-        java.io.File f = new java.io.File(lastDownloadedPath);
-        if (!f.exists() || f.length() == 0) return null;
-        return lastDownloadedPath;
+    }
+
+    /** 按文本内容查当初导入时的标题。命中返回标题，否则 null。 */
+    private String lookupImportTitle(String text) {
+        if (text == null || text.trim().isEmpty()) return null;
+        final String key = importKeyOf(text);
+        if (key == null) return null;
+        try {
+            String title = getSharedPreferences(PREFS_IMPORT_MAP, MODE_PRIVATE)
+                .getString(key, null);
+            if (title != null && !title.isEmpty()) return title;
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    /**
+     * 从音频库加载音频后，把「当前文档身份」同步成这份音频自己的名字。
+     *
+     * 为什么必须做：否则会出现这种情况——
+     *   导入《三体》→ 生成 三体.mp3 → 从音频库加载《凡人》的音频
+     *   → 文本框变成凡人的内容，但 importedFileName 还是「三体」
+     *   → 点生成时会用「三体」这个名字，撞上 三体.mp3，弹窗要求删除
+     *   → 用户本想给凡人另存，结果把三体删了。
+     *
+     * @param audioPath 被加载的 mp3 路径
+     * @param loadedText 映射表里的原文（可能为 null）
+     */
+    private void adoptDocumentIdentity(String audioPath, String loadedText) {
+        if (audioPath == null) return;
+        String fileName = new File(audioPath).getName();
+        String stem = fileName;
+        int dot = stem.toLowerCase(Locale.US).lastIndexOf(".mp3");
+        if (dot > 0) stem = stem.substring(0, dot);
+        if (stem.isEmpty()) return;
+        // 时间戳名的音频没有「文档名」意义，当作无导入记录
+        if (isTimestampName(stem)) {
+            importedFileName = null;
+            importedTextSnapshot = null;
+            log("INFO", "加载的音频是时间戳名，清空当前导入身份");
+            return;
+        }
+        importedFileName = stem;
+        importedTextSnapshot = loadedText;
+        if (loadedText != null && loadedText.trim().length() > 0) {
+            rememberImport(stem, loadedText);
+        }
+        log("INFO", "当前文档身份已切换为《" + stem + "》");
+    }
+
+    /**
+     * 老数据迁移：早期版本只存了「当前的导入名 + 快照」这一对，
+     * 启动时把它们补进映射表，这样老用户的记录也能用新逻辑查到。
+     */
+    private void migrateLegacyImportRecord() {
+        try {
+            if (importedFileName == null || importedFileName.isEmpty()
+                || importedTextSnapshot == null || importedTextSnapshot.trim().isEmpty()) {
+                return;
+            }
+            String key = importKeyOf(importedTextSnapshot);
+            SharedPreferences sp = getSharedPreferences(PREFS_IMPORT_MAP, MODE_PRIVATE);
+            if (key != null && sp.getString(key, null) == null) {
+                rememberImport(importedFileName, importedTextSnapshot);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * 决定这次产物该叫什么名字（不含 .mp3）。
+     *
+     * 规则很简单：只要是导入的文档，文件名就固定沿用导入时的名字，
+     * 不管输入框里的文字后来改成什么样——改了字仍然是同一份文档，名字不该变。
+     * 只有完全没有导入记录（纯手输文本）才用时间戳命名。
+     *
+     * 这一点很关键：如果改字后名字退回时间戳，
+     * 「文件名」这个维度就永远比不上，旧文件也就拦不住了。
+     */
+    private String buildOutputBaseName(String currentText) {
+        if (importedFileName != null && !importedFileName.isEmpty()) {
+            return importedFileName;
+        }
+        // 兜底：会话里的导入名可能丢了，但映射表里还留着这份文本对应的标题
+        final String byMap = lookupImportTitle(currentText);
+        if (byMap != null && !byMap.isEmpty()) return byMap;
+
+        return new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+    }
+
+    /** 判断是不是「yyyyMMdd_HHmmss」形式的时间戳名。 */
+    private static boolean isTimestampName(String name) {
+        if (name == null) return true;
+        return name.matches("\\d{8}_\\d{6}");
+    }
+
+    /** Download/EdgeTTS 目录。 */
+    private static File edgeTtsDir() {
+        return new File(Environment.getExternalStoragePublicDirectory(
+            Environment.DIRECTORY_DOWNLOADS), "EdgeTTS");
+    }
+
+    /**
+     * 从 .ttsmap 首行读出文本指纹。
+     * 首行格式：时长|文本长度|文本指纹|原文Base64
+     * @return 文本指纹字符串，读不到返回 null
+     */
+    private static String readMapTextHash(File mapFile) {
+        if (mapFile == null || !mapFile.exists() || mapFile.length() <= 0) return null;
+        java.io.BufferedReader br = null;
+        try {
+            br = new java.io.BufferedReader(new java.io.InputStreamReader(
+                new FileInputStream(mapFile), "UTF-8"));
+            String head = br.readLine();
+            if (head == null) return null;
+            String[] hp = head.split("\\|", -1);
+            if (hp.length < 3) return null;
+            String h = hp[2];
+            return (h == null || h.trim().isEmpty()) ? null : h.trim();
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (br != null) try { br.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /**
+     * 生成前的冲突检查结果。
+     * 规则：只要过去生成的产物里有「同名」或「同内容」，都必须先删旧的才能生成新的。
+     */
+    static class GenConflict {
+        /** 冲突的 mp3 绝对路径。 */
+        String mp3Path;
+        /** 与当前意图的关系。 */
+        boolean sameName;
+        boolean sameContent;
+        /** 历史文件的文本字数（读不到为 0）。 */
+        int oldTextLen;
+        String oldTextHash;
+        /** 是否弹窗确认过、准备覆盖。 */
+        boolean approved;
+
+        String describe() {
+            StringBuilder sb = new StringBuilder();
+            if (sameName) sb.append("同名");
+            if (sameName && sameContent) sb.append("且同内容");
+            if (!sameName && sameContent) sb.append("同内容但不同名");
+            return sb.toString();
+        }
+    }
+
+    /**
+     * 扫描 Download/EdgeTTS/ 下所有已生成产物，找出与本次生成冲突的那一个。
+     *
+     * 冲突定义（任意一条命中即冲突）：
+     *   1. 文件名相同（覆盖 baseName 对应的 mp3）
+     *   2. 文本指纹相同（内容一样的产物已经存在，只是名字不同）
+     *
+     * @param baseName 本次要用的文件名（不含 .mp3）；时间戳名返回 null（天然唯一）
+     * @param currentText 当前待生成的文本
+     * @return 冲突信息；无冲突返回 null
+     */
+    private GenConflict findGenerationConflict(String baseName, String currentText) {
+        final String curHash = textHash(currentText);
+        final boolean isTs = isTimestampName(baseName);
+
+        // 1. 先看同名文件
+        //    buildOutputBaseName() 里只要还有导入记录就一定沿用原名，
+        //    所以哪怕改了字，名字仍是《三体》，这里照样能命中旧产物。
+        GenConflict byName = null;
+        if (!isTs) {
+            File same = new File(edgeTtsDir(), baseName + ".mp3");
+            if (same.exists() && same.length() > 0) {
+                byName = new GenConflict();
+                byName.mp3Path = same.getAbsolutePath();
+                byName.sameName = true;
+                File mf = new File(mapPathFor(byName.mp3Path));
+                byName.oldTextHash = readMapTextHash(mf);
+                byName.sameContent = (byName.oldTextHash != null
+                    && byName.oldTextHash.equals(curHash));
+                byName.oldTextLen = readMapTextLen(mf);
+            }
+        }
+
+        // 2. 再扫全目录找同内容（不同名）的产物
+        GenConflict byContent = null;
+        File dir = edgeTtsDir();
+        File[] fs = null;
+        try { fs = dir.listFiles(); } catch (Throwable ignored) {}
+        if (fs != null) {
+            for (File f : fs) {
+                if (f == null || !f.isFile()) continue;
+                String n = f.getName();
+                if (!n.toLowerCase(Locale.US).endsWith(".mp3")) continue;
+                if (f.length() <= 0) continue;
+                // 同名的那份已经查过了，跳过避免重复
+                if (byName != null && f.getAbsolutePath().equals(byName.mp3Path)) continue;
+
+                File mf = new File(mapPathFor(f.getAbsolutePath()));
+                String h = readMapTextHash(mf);
+                if (h == null || !h.equals(curHash)) continue;
+
+                byContent = new GenConflict();
+                byContent.mp3Path = f.getAbsolutePath();
+                byContent.sameContent = true;
+                byContent.oldTextHash = h;
+                byContent.oldTextLen = readMapTextLen(mf);
+                break;
+            }
+        }
+        if (fs == null) {
+            log("INFO", "目录读不到，跳过同内容扫描（可能缺所有文件访问权限）");
+        }
+
+        // 3. 同名优先（同一个物理文件，语义更直接）
+        if (byName != null) return byName;
+        return byContent;
+    }
+
+    /** 从 .ttsmap 首行读出文本长度（第2段）。 */
+    private static int readMapTextLen(File mapFile) {
+        if (mapFile == null || !mapFile.exists() || mapFile.length() <= 0) return 0;
+        java.io.BufferedReader br = null;
+        try {
+            br = new java.io.BufferedReader(new java.io.InputStreamReader(
+                new FileInputStream(mapFile), "UTF-8"));
+            String head = br.readLine();
+            if (head == null) return 0;
+            String[] hp = head.split("\\|", -1);
+            if (hp.length < 2) return 0;
+            return (int) parseLongSafe(hp[1], 0);
+        } catch (Throwable t) {
+            return 0;
+        } finally {
+            if (br != null) try { br.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /**
+     * 遇到冲突时的处理。
+     *
+     * 两种情况分开走：
+     *   1. 同名 + 同内容 → 文件本来就对了，弹窗提示「已经生成过了」，直接加载复用，
+     *      不删除任何东西。
+     *   2. 其余（同名不同内容 / 不同名但同内容）→ 必须删掉旧的才能生成新的，
+     *      弹窗明确列出会删什么，用户确认后删除并继续。
+     */
+    private void showConflictDialogAndProceed(final GenConflict c,
+                                              final String currentText,
+                                              final Runnable onProceed) {
+        // ===== 情况1：同名且同内容 → 已经生成过了，直接复用 =====
+        if (c.sameName && c.sameContent) {
+            final String reusedPath = c.mp3Path;
+            final File reusedFile = new File(reusedPath);
+            log("INFO", "同名且同内容，直接复用已有产物：" + reusedPath);
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    tvStatus.setText("该文件已经生成过了 ✓  直接加载");
+                }
+            });
+            showConfirmDialog(
+                "已经生成过了",
+                "这个文件之前已经生成过，内容和现在完全一样：\n"
+                + "  文件      " + reusedFile.getName() + "\n"
+                + (c.oldTextLen > 0
+                    ? "  内容字数  " + c.oldTextLen + " 字\n" : "")
+                + (reusedFile.exists()
+                    ? "  文件大小  " + humanSize(reusedFile.length()) + "\n" : "")
+                + "\n不需要重新生成，直接打开这个文件即可。",
+                "重新生成",              // 左：强行走删除重建流程
+                new Runnable() {
+                    @Override public void run() {
+                        // 用户坚持要重新生成 → 走删除流程
+                        confirmDeleteAndRegenerate(c, currentText, onProceed);
+                    }
+                },
+                "直接打开",              // 右：复用
+                new Runnable() {
+                    @Override public void run() {
+                        loadDownloadedAudio(reusedPath, reusedPath);
+                    }
+                });
+            return;
+        }
+
+        // ===== 情况2：必须删旧的 =====
+        confirmDeleteAndRegenerate(c, currentText, onProceed);
+    }
+
+    /** 同名不同内容 / 不同名但同内容：弹窗确认后删除旧产物再生成。 */
+    private void confirmDeleteAndRegenerate(final GenConflict c,
+                                            final String currentText,
+                                            final Runnable onProceed) {
+        final File mp3 = new File(c.mp3Path);
+        final File map = new File(mapPathFor(c.mp3Path));
+        final String name = mp3.getName();
+
+        StringBuilder sb = new StringBuilder();
+        if (c.sameName) {
+            sb.append("已经有一个同名文件，但内容不一样：\n");
+            sb.append("  旧文件    ").append(name).append("\n");
+            if (c.oldTextLen > 0) sb.append("  旧内容    ").append(c.oldTextLen).append(" 字\n");
+            sb.append("  当前内容  ").append(currentText.length()).append(" 字\n");
+            sb.append("\n要继续生成，必须先删除旧的那一份。");
+        } else {
+            sb.append("这段内容之前已经生成过了，只是文件名不同：\n");
+            sb.append("  已有文件  ").append(name).append("\n");
+            if (c.oldTextLen > 0) sb.append("  内容字数  ").append(c.oldTextLen).append(" 字\n");
+            sb.append("\n要继续生成新的，必须先删除这一份。");
+        }
+        sb.append("\n将要删除：\n");
+        sb.append("  ✓ 本地音频      ").append(name);
+        if (mp3.exists()) sb.append("（").append(humanSize(mp3.length())).append("）");
+        sb.append("\n  ✓ 本地映射表    ").append(map.getName());
+        if (map.exists()) sb.append("（").append(humanSize(map.length())).append("）");
+        sb.append("\n  ✓ 云端映射表    （按音频指纹）");
+        sb.append("\n删除后不可恢复。");
+
+        showConfirmDialog(
+            "需要先删除旧文件",
+            sb.toString(),
+            "取消",
+            null,
+            "删除并继续生成",
+            new Runnable() {
+                @Override public void run() {
+                    // 后台删除，避免卡 UI
+                    new Thread(new Runnable() {
+                        @Override public void run() {
+                            boolean ok = deleteGeneratedOutput(c.mp3Path);
+                            final boolean fOk = ok;
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() {
+                                    if (!fOk) {
+                                        tvStatus.setText("删除旧文件失败，已取消生成");
+                                        Toast.makeText(MainActivity.this,
+                                            "旧文件删除失败，请检查「所有文件访问」权限",
+                                            Toast.LENGTH_LONG).show();
+                                        return;
+                                    }
+                                    log("INFO", "旧产物已删除，继续生成：" + name);
+                                    onProceed.run();
+                                }
+                            });
+                        }
+                    }, "tts-delete-conflict").start();
+                }
+            });
+    }
+
+    /**
+     * 删除一份已生成的产物：mp3 + 同名 .ttsmap + 云端记录。
+     * 关键顺序：先在文件还在时算出 md5，再删文件，最后用 md5 删云端。
+     *
+     * @return 是否成功删除本地 mp3
+     */
+    private boolean deleteGeneratedOutput(final String mp3Path) {
+        if (mp3Path == null) return false;
+        final File mp3 = new File(mp3Path);
+        final File map = new File(mapPathFor(mp3Path));
+
+        // 1. 先算指纹（文件删了就再也算不出来）
+        final String md5 = audioMd5Of(mp3Path);
+
+        // 2. 删本地 mp3
+        boolean mp3Deleted = false;
+        try {
+            if (mp3.exists()) mp3Deleted = mp3.delete();
+            else mp3Deleted = true;   // 本来就不存在，视为已达成
+        } catch (Throwable t) {
+            log("WARN", "删除 mp3 失败: " + t.getMessage());
+        }
+        if (!mp3Deleted) {
+            log("WARN", "mp3 删除失败，放弃后续清理：" + mp3Path);
+            return false;
+        }
+
+        // 3. 删映射表
+        try {
+            if (map.exists() && map.delete()) {
+                log("INFO", "映射表已删除：" + map.getAbsolutePath());
+            }
+        } catch (Throwable t) {
+            log("WARN", "删除映射表失败: " + t.getMessage());
+        }
+
+        // 4. 删云端记录
+        if (md5 != null) {
+            try {
+                MapCloud.delete(MainActivity.this, md5, true);
+                log("INFO", "云端记录已删除：" + md5);
+            } catch (Throwable t) {
+                log("WARN", "删除云端记录失败: " + t.getMessage());
+            }
+        }
+        log("INFO", "产物已删除：" + mp3Path);
+        return true;
+    }
+
+    /**
+     * 记录本次产物：既按路径记一份（旧的复用逻辑用），
+     * 也把导入名/快照固化下来，保证重启后还能认定它是「导入文件」。
+     */
+    private void rememberOutput(String path, String text) {
+        saveDownloadRecord(path, buildSignature(text));
+        try {
+            SharedPreferences.Editor e = getSharedPreferences(PREFS_SESSION, MODE_PRIVATE).edit();
+            e.putString(K_IMPORT_NAME, importedFileName);
+            e.putString(K_IMPORT_SNAPSHOT, importedTextSnapshot);
+            e.apply();
+        } catch (Throwable ignored) {}
     }
 
     // ======================= 音频库（列出已生成的 mp3 供选择） =======================
@@ -2587,6 +3050,8 @@ public class MainActivity extends Activity {
                             final String t = origText[0];
                             if (t == null || t.length() == 0) {
                                 // 有映射表但没存原文（旧版文件）
+                                // 原文拿不到，但文档身份仍要跟着这份音频走
+                                adoptDocumentIdentity(path, null);
                                 tvStatus.setText("已加载：" + name + " ✓  高亮精确对齐");
                                 return;
                             }
@@ -2602,6 +3067,7 @@ public class MainActivity extends Activity {
                                 tvCount.setText(t.length() + " 字");
                                 tvStatus.setText("已加载：" + name + " ✓  原文已填入，高亮精确对齐");
                                 audioSourceText = t;
+                                adoptDocumentIdentity(path, t);
                                 return;
                             }
 
@@ -2609,6 +3075,7 @@ public class MainActivity extends Activity {
                             if (current.equals(t)) {
                                 tvStatus.setText("已加载：" + name + " ✓  高亮精确对齐");
                                 audioSourceText = t;
+                                adoptDocumentIdentity(path, t);
                                 return;
                             }
 
@@ -2631,9 +3098,9 @@ public class MainActivity extends Activity {
                                         tvStatus.setText("已加载：" + nameFinal + " ✓  原文已填入，高亮精确对齐");
                                         audioSourceText = t;
                                         clearTextLostPlaceholder();
-                                        // 文本换成了这份音频的原文，不再属于当初导入的 txt
-                                        importedFileName = null;
-                                        importedTextSnapshot = null;
+                                        // 把当前文档身份切成这份音频自己的名字，
+                                        // 否则之后点生成会误用上一份文档的名字去撞别人的文件
+                                        adoptDocumentIdentity(path, t);
                                     }
                                 });
                         }
@@ -2707,6 +3174,10 @@ public class MainActivity extends Activity {
 
         // 恢复上次下载记录（用于避免重复生成）
         restoreDownloadRecord();
+
+        // 老数据迁移：把旧版「导入名 + 快照」补进文本指纹映射表，
+        // 这样老用户新版本也能用「改回来还认得」的逻辑
+        migrateLegacyImportRecord();
 
         tvCount.setText(etInput.getText().length() + " 字");
         if (restored) {
@@ -2805,6 +3276,25 @@ public class MainActivity extends Activity {
     private static final String K_VOLUME      = "session_volume";
     private static final String K_VOICE       = "session_voice";
     private static final String K_SEG_COUNT   = "session_seg_count";
+    /**
+     * 导入的 txt 文件名（不含后缀）。
+     * 必须持久化：否则退出重进后 importedFileName 变 null，
+     * 再次生成会改用时间戳命名，凭空多出一个同内容的 mp3。
+     */
+    private static final String K_IMPORT_NAME     = "session_import_name";
+    /** 导入时的文本快照，用于判断文本有没有被改过（改过就不能再沿用旧文件名）。 */
+    private static final String K_IMPORT_SNAPSHOT = "session_import_snapshot";
+
+    /**
+     * 导入标题映射表：「文本指纹 → 标题」。
+     * 与 K_IMPORT_NAME 的区别：这里只增不删，能记住所有导入过的文档，
+     * 所以文本改了又改回来、或中途加载了别的音频，仍然认得出原名。
+     */
+    private static final String PREFS_IMPORT_MAP   = "tts_import_map";
+    /** 插入顺序，用于超出上限时淘汰最老的条目。 */
+    private static final String KEY_IMPORT_ORDER   = "__order__";
+    /** 映射表最多保留多少条，防止无限增长（一条约 40 字节，200 条约 8 KB）。 */
+    private static final int    IMPORT_MAP_MAX     = 200;
 
     private static final String PREFS_VOICES = "edge_tts_voices_cache";
     private static final String KEY_VOICES_JSON = "voices_json";
@@ -3703,22 +4193,34 @@ public class MainActivity extends Activity {
             return;
         }
 
-        // 先看看之前是不是已经生成并下载过完全一样的产物（同样的文本+音色+语速+音量）
-        final String reusable = findReusableDownload(text);
-        if (reusable != null) {
-            log("INFO", "发现可复用的已下载文件，跳过生成：" + reusable);
+        // ===== 生成前冲突检查 =====
+        // 规则：只要过去生成的产物里有「同名」或「同内容」，都必须先删旧的才能生成新的。
+        // 这样永远不会出现两个同内容文件共用一条云端记录、或加载到旧内容的情况。
+        final String baseName = buildOutputBaseName(text);
+        final GenConflict conflict = findGenerationConflict(baseName, text);
+        if (conflict != null) {
+            log("INFO", "生成前发现冲突（" + conflict.describe() + "）：" + conflict.mp3Path
+                + "，需要用户确认删除后才能继续");
             runOnUiThread(new Runnable() {
                 @Override public void run() {
-                    tvStatus.setText("已有下载好的音频，直接加载 ✓");
-                    Toast.makeText(MainActivity.this,
-                        "这份内容之前已生成并下载过，直接加载，无需重新生成",
-                        Toast.LENGTH_LONG).show();
+                    tvStatus.setText("发现已有同名/同内容文件，需要先删除");
                 }
             });
-            loadDownloadedAudio(reusable, reusable);   // reusable 就是真实下载路径
+            showConflictDialogAndProceed(conflict, text, new Runnable() {
+                @Override public void run() { doSynthesize(text); }
+            });
             return;
         }
 
+        doSynthesize(text);
+    }
+
+    /**
+     * 真正执行合成。
+     * 从 startSynthesizeAndPlay() 拆出来，是因为冲突检查需要等用户确认，
+     * 确认后才调用这里。
+     */
+    private void doSynthesize(final String text) {
         currentAction = StopReason.SYNTHESIZING;
         setInputEditable(false, "生成中");   // 生成期间禁止改文本，否则分段和音频对不上
         setVolumeEditable(false);            // 生成期间禁止拖音量，否则签名对不上
@@ -4436,14 +4938,10 @@ public class MainActivity extends Activity {
     private void doSave() {
         if (chunks.isEmpty()) { Toast.makeText(this, "没有可保存的结果", Toast.LENGTH_SHORT).show(); return; }
 
-        final String ts = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
-        // 只有在「文本与导入时完全一致」时才沿用 txt 的文件名，否则用时间戳
+        // 命名规则统一走 buildOutputBaseName()：
+        // 导入的文件且文本没改过 → 用原名；否则用时间戳。
         final String currentText = etInput.getText().toString();
-        final boolean sameAsImported = importedFileName != null
-            && !importedFileName.isEmpty()
-            && importedTextSnapshot != null
-            && currentText.equals(importedTextSnapshot);
-        final String baseName = sameAsImported ? importedFileName : ts;
+        final String baseName = buildOutputBaseName(currentText);
 
         workerThread = new Thread(new Runnable() {
 				@Override public void run() {
@@ -4469,8 +4967,10 @@ public class MainActivity extends Activity {
 						}
 						String fileAbs = saveBytesToDownload(fileRel, data, "audio/mpeg");
 						log("INFO", "已保存：" + fileAbs + " （" + chunks.size() + " 段合并）");
-						// 记录产物路径 + 配置签名，下次同样的配置可直接复用，不用重新生成
-						saveDownloadRecord(fileAbs, buildSignature(etInput.getText().toString()));
+						// 记录产物路径 + 配置签名，下次同样的配置可直接复用
+						// rememberOutput 里还会把导入名/快照立刻写盘，
+						// 避免「刚导出就退出」导致重启后忘了这是导入的文件
+						rememberOutput(fileAbs, etInput.getText().toString());
 
 						// 把 WordBoundary 映射表存成伴随文件，以后从音频库加载时高亮能精确对齐
 						if (fileAbs != null && fileAbs.toLowerCase(Locale.US).endsWith(".mp3")) {
@@ -4678,8 +5178,8 @@ public class MainActivity extends Activity {
 							log("INFO", "导入 txt 成功, " + text.length() + " 字 from " + uri);
 							runOnUiThread(new Runnable() {
 									@Override public void run() {
-										importedFileName = importedName;
-										importedTextSnapshot = text;
+										// 登记进「文本指纹 → 标题」映射表，只增不删
+										rememberImport(importedName, text);
 										clearTextLostPlaceholder();
 										restoringSession = true;
 										etInput.setText(text);

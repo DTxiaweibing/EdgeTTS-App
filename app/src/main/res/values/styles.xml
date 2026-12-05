@@ -28,4 +28,27 @@
         <item name="android:background">@drawable/bg_btn_danger</item>
     </style>
 
+    <!-- ===== 歌曲信息面板 ===== -->
+    <style name="MetaLabel">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:textSize">12sp</item>
+        <item name="android:textColor">@color/textSub</item>
+        <item name="android:paddingTop">8dp</item>
+        <item name="android:paddingBottom">2dp</item>
+    </style>
+
+    <style name="MetaInput">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">42dp</item>
+        <item name="android:textSize">14sp</item>
+        <item name="android:textColor">@color/textMain</item>
+        <item name="android:textColorHint">#B4BDB8</item>
+        <item name="android:background">@drawable/bg_meta_input</item>
+        <item name="android:paddingHorizontal">10dp</item>
+        <item name="android:singleLine">true</item>
+        <item name="android:saveEnabled">false</item>
+        <item name="android:freezesText">false</item>
+    </style>
+
 </resources>

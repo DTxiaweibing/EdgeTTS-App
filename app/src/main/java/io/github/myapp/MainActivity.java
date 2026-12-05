@@ -146,9 +146,19 @@ public class MainActivity extends Activity {
 
     private static final int REQUEST_OPEN_DOCUMENT  = 1002;
     private static final int REQUEST_ALL_FILES      = 2004;
+    /** 选择封面图片。 */
+    private static final int REQUEST_PICK_COVER     = 3005;
 
 
     private static final int MAX_CHUNK_SIZE = 500;
+
+    /**
+     * 单次合成允许的最大分段数。
+     *
+     * 按 500 字/段算，100 段 = 5 万字（约 3.3 小时音频）。
+     * 留一点余量给「导入上限 3 万字 + 标点切分导致段数偏多」的情况。
+     */
+    private static final int MAX_SEGMENTS = 100;
 
     // ======================= 数据 =======================
     static class Chunk {
@@ -582,6 +592,23 @@ public class MainActivity extends Activity {
     private Button btnImportTxt;  // 导入 txt
     private Button btnPreview;    // 试听
     private Button btnLog;        // 运行日志
+    /** 圆形封面转盘：无封面时显示「插入封面」文字，有封面时显示图片并随播放旋转。 */
+    private CoverPanel coverPanel;
+    /** 转盘容器（点击热区）。 */
+    private View coverBox;
+    /**
+     * 当前显示的封面是否来自「已加载的 mp3」。
+     *
+     * 为 true 时封面锁定不可改：这张图是那份 mp3 自带的，改了它对不上音频。
+     * 只有两种情况会解锁：
+     *   1. 重新导入的文本「文件名和内容」都与这份 mp3 不一致（是另一份文档）
+     *   2. 这份 mp3 被删掉（冲突重生成 / 音频库删除）
+     */
+    private volatile boolean coverLockedToAudio = false;
+    /** 锁定时那份 mp3 的文件名（不含 .mp3），用于判断标题是否变化。 */
+    private volatile String coverLockedStem = null;
+    /** 锁定时那份 mp3 的原文指纹，用于判断内容是否变化。 */
+    private volatile String coverLockedTextHash = null;
     private TextView tvStatus;
     private ProgressBar progressBar;
     private TextView tvTime;
@@ -599,40 +626,87 @@ public class MainActivity extends Activity {
     // ======================= 会话保存 / 恢复 =======================
 
     /** 文本指纹：用来判断"这份文本的音频是否已经生成过"。 */
+    /**
+     * 文本指纹：用来判断"这份文本的音频是否已经生成过"。
+     *
+     * 加了一层缓存：大文本（几十万字）每次 getBytes 会额外分配几百 KB，
+     * 而这个函数在生成前、保存后、查重时会被反复调用十几次，
+     * 缓存最近一次结果能省掉大量临时对象。
+     */
+    private static volatile String hashCacheText = null;
+    private static volatile String hashCacheValue = null;
+
     private static String textHash(String text) {
+        if (text == null) text = "";
+        // 命中缓存（同一个字符串对象 + 相同内容）直接返回
+        if (hashCacheText != null && hashCacheText.equals(text)) {
+            return hashCacheValue;
+        }
         try {
             java.security.MessageDigest md = java.security.MessageDigest.getInstance("MD5");
             byte[] d = md.digest(text.getBytes("UTF-8"));
             StringBuilder sb = new StringBuilder();
             for (byte b : d) sb.append(String.format(java.util.Locale.US, "%02x", b));
-            return sb.toString();
+            String val = sb.toString();
+            hashCacheText = text;
+            hashCacheValue = val;
+            return val;
         } catch (Throwable t) {
             return String.valueOf(text.length());
         }
     }
 
-    /** 保存当前会话状态（文本 / 语速 / 音色 / 生成段数 / 下载记录）。 */
+    /**
+     * 保存当前会话状态（文本 / 语速 / 音色 / 生成段数 / 下载记录）。
+     *
+     * 注意：只在内存里读一次快照，真正的写盘放到子线程。
+     * 大文本（几十万字）同步写 SharedPreferences 会卡主线程，
+     * onPause 时尤其明显，用户切后台会觉得「卡住」甚至 ANR。
+     */
     private void saveSession() {
         try {
-            SharedPreferences.Editor e = getSharedPreferences(PREFS_SESSION, MODE_PRIVATE).edit();
-            // 占位提示不是真实文本，不能存进会话（否则下次启动会恢复成占位符）
-            String text = showingLostPlaceholder ? "" : etInput.getText().toString();
-            e.putString(K_TEXT, text);
-            e.putString(K_TEXT_HASH, textHash(text));
-            e.putInt(K_RATE, ratePercent);
-            e.putInt(K_VOLUME, volumePercent);
-            e.putString(K_VOICE, getSelectedShortName());
-            e.putInt(K_SEG_COUNT, chunks.size());
-            // 导入的文件名和快照必须一起存：
-            // 不存的话，重启后 importedFileName 变 null，再生成就会改用时间戳命名，
-            // 于是同一份内容产生两个 mp3（一个原名、一个时间戳名）。
-            e.putString(K_IMPORT_NAME, importedFileName);
-            e.putString(K_IMPORT_SNAPSHOT, importedTextSnapshot);
-            e.apply();
-            log("INFO", "会话已保存：文本 " + text.length() + " 字，语速 "
-                + ratePercent + "%，音色 " + getSelectedShortName()
-                + "，已生成 " + chunks.size() + " 段"
-                + "，导入名=" + (importedFileName == null ? "无" : importedFileName));
+            // 在调用线程（主线程）取快照，避免子线程访问 UI
+            final String text = showingLostPlaceholder ? "" : etInput.getText().toString();
+            final String textHashVal = textHash(text);
+            // 会话里只存开头部分：全文另有 .ttsmap / mp3 标签保存，
+            // 存进 SharedPreferences 只会让 XML 越来越大、启动变慢
+            final String textToStore = text.length() > TextLimits.MAX_SESSION_CHARS
+                ? text.substring(0, TextLimits.MAX_SESSION_CHARS)
+                : text;
+            final boolean truncated = text.length() > TextLimits.MAX_SESSION_CHARS;
+            final int rate = ratePercent;
+            final int volume = volumePercent;
+            final String voice = getSelectedShortName();
+            final int segCount = chunks.size();
+            final String impName = importedFileName;
+            final String impSnapshot = importedTextSnapshot;
+
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        SharedPreferences.Editor e = getSharedPreferences(
+                            PREFS_SESSION, MODE_PRIVATE).edit();
+                        e.putString(K_TEXT, textToStore);
+                        e.putString(K_TEXT_HASH, textHashVal);
+                        e.putInt(K_RATE, rate);
+                        e.putInt(K_VOLUME, volume);
+                        e.putString(K_VOICE, voice);
+                        e.putInt(K_SEG_COUNT, segCount);
+                        e.putString(K_IMPORT_NAME, impName);
+                        // 只存指纹：全文由 .ttsmap / mp3 标签保存，这里不重复占空间
+                        e.putString(K_IMPORT_HASH, textHash(impSnapshot));
+                        e.apply();
+                    } catch (Throwable t) {
+                        log("WARN", "写会话失败: " + t.getMessage());
+                    }
+                }
+            }, "tts-save-session").start();
+
+            log("INFO", "会话已保存：文本 " + text.length() + " 字"
+                + (truncated ? "（会话里只存前 " + TextLimits.MAX_SESSION_CHARS + " 字）" : "")
+                + "，语速 " + rate + "%，音色 " + voice
+                + "，已生成 " + segCount + " 段"
+                + "，导入名=" + (impName == null ? "无" : impName));
         } catch (Throwable t) {
             log("WARN", "保存会话失败: " + t.getMessage());
         }
@@ -670,12 +744,19 @@ public class MainActivity extends Activity {
             // 导入文件名与快照：重启后也要记得这份文本是从哪个 txt 来的，
             // 这样再生成时才能沿用原名，而不是退回时间戳。
             final String importName = sp.getString(K_IMPORT_NAME, null);
-            final String importSnapshot = sp.getString(K_IMPORT_SNAPSHOT, null);
+            final String importHash = sp.getString(K_IMPORT_HASH, null);
             importedFileName = importName;
-            importedTextSnapshot = importSnapshot;
+            // 快照全文不强求恢复：命名只需要「导入名 + 文本指纹」。
+            // 若当前会话文本还在，就用它当快照，保持相等判断可用。
+            if (text != null && text.length() > 0
+                && importHash != null && importHash.equals(textHash(text))) {
+                importedTextSnapshot = text;
+            } else {
+                importedTextSnapshot = null;
+            }
             if (importName != null) {
-                log("INFO", "已恢复导入记录：源文件 " + importName + ".txt，快照 "
-                    + (importSnapshot == null ? "缺失" : importSnapshot.length() + " 字"));
+                log("INFO", "已恢复导入记录：源文件 " + importName + ".txt，指纹 "
+                    + (importHash == null ? "缺失" : importHash.substring(0, 8)));
             }
 
             // 文本
@@ -999,7 +1080,7 @@ public class MainActivity extends Activity {
                 byName = new GenConflict();
                 byName.mp3Path = same.getAbsolutePath();
                 byName.sameName = true;
-                File mf = new File(mapPathFor(byName.mp3Path));
+                File mf = findExistingMapFile(byName.mp3Path);
                 byName.oldTextHash = readMapTextHash(mf);
                 byName.sameContent = (byName.oldTextHash != null
                     && byName.oldTextHash.equals(curHash));
@@ -1021,7 +1102,7 @@ public class MainActivity extends Activity {
                 // 同名的那份已经查过了，跳过避免重复
                 if (byName != null && f.getAbsolutePath().equals(byName.mp3Path)) continue;
 
-                File mf = new File(mapPathFor(f.getAbsolutePath()));
+                File mf = findExistingMapFile(f.getAbsolutePath());
                 String h = readMapTextHash(mf);
                 if (h == null || !h.equals(curHash)) continue;
 
@@ -1158,9 +1239,7 @@ public class MainActivity extends Activity {
                                 @Override public void run() {
                                     if (!fOk) {
                                         tvStatus.setText("删除旧文件失败，已取消生成");
-                                        Toast.makeText(MainActivity.this,
-                                            "旧文件删除失败，请检查「所有文件访问」权限",
-                                            Toast.LENGTH_LONG).show();
+                                        showToastLong("旧文件删除失败，请检查「所有文件访问」权限");
                                         return;
                                     }
                                     log("INFO", "旧产物已删除，继续生成：" + name);
@@ -1219,19 +1298,26 @@ public class MainActivity extends Activity {
             }
         }
         log("INFO", "产物已删除：" + mp3Path);
+        // 如果封面正锁定在这份音频上，删除后要解锁，否则转盘永远挂着旧封面
+        unlockCoverIfBelongsTo(mp3Path);
         return true;
     }
 
     /**
      * 记录本次产物：既按路径记一份（旧的复用逻辑用），
-     * 也把导入名/快照固化下来，保证重启后还能认定它是「导入文件」。
+     * 也把导入名固化下来，保证重启后还能认定它是「导入文件」。
+     *
+     * 注意：这里不存 importedTextSnapshot 全文。
+     * 几十万字的文本塞进 SharedPreferences 会让 XML 膨胀到几 MB，
+     * 每次读写都变慢；文本指纹已经足够判断「是不是同一份文档」。
      */
     private void rememberOutput(String path, String text) {
         saveDownloadRecord(path, buildSignature(text));
         try {
             SharedPreferences.Editor e = getSharedPreferences(PREFS_SESSION, MODE_PRIVATE).edit();
             e.putString(K_IMPORT_NAME, importedFileName);
-            e.putString(K_IMPORT_SNAPSHOT, importedTextSnapshot);
+            // 用指纹代替全文：判断身份只需要指纹，不占空间
+            e.putString(K_IMPORT_HASH, textHash(importedTextSnapshot));
             e.apply();
         } catch (Throwable ignored) {}
     }
@@ -1748,26 +1834,27 @@ public class MainActivity extends Activity {
 
     private static final String PREFS_MD5 = "tts_audio_md5";
 
-    /** 记住某个音频文件的 MD5（key=绝对路径）。 */
-    private void saveAudioMd5(String audioPath, String md5) {
-        try {
-            if (audioPath == null || md5 == null) return;
-            getSharedPreferences(PREFS_MD5, MODE_PRIVATE).edit()
-                .putString(audioPath, md5).apply();
-        } catch (Throwable ignored) {}
-    }
-
     /** 取某音频文件的 MD5：先查本地记录，没有就算（并缓存）。 */
     private String audioMd5Of(String audioPath) {
         if (audioPath == null) return null;
+        File f = new File(audioPath);
+        // 缓存要带「文件大小 + 修改时间」校验：
+        // 嵌入 ID3 标签后文件变了，但路径没变，
+        // 如果只按路径缓存就会返回嵌入前的旧 md5，导致云端查询对不上。
+        final String cacheKey = audioPath + "#" + (f.exists() ? f.length() : 0)
+            + "@" + (f.exists() ? f.lastModified() : 0);
         try {
             String cached = getSharedPreferences(PREFS_MD5, MODE_PRIVATE)
-                .getString(audioPath, null);
+                .getString(cacheKey, null);
             if (cached != null) return cached;
         } catch (Throwable ignored) {}
-        File f = new File(audioPath);
         String md5 = MapCloud.fileMd5(f);
-        if (md5 != null) saveAudioMd5(audioPath, md5);
+        if (md5 != null) {
+            try {
+                getSharedPreferences(PREFS_MD5, MODE_PRIVATE).edit()
+                    .putString(cacheKey, md5).apply();
+            } catch (Throwable ignored) {}
+        }
         return md5;
     }
 
@@ -1788,7 +1875,7 @@ public class MainActivity extends Activity {
 
         final String mp = (e.file != null) ? e.file.getAbsolutePath() : guessRealPath(e.name);
         final boolean mp3Exists = (mp != null) && new File(mp).exists();
-        final File mapFile = (mp != null) ? new File(mapPathFor(mp)) : null;
+        final File mapFile = (mp != null) ? findExistingMapFile(mp) : null;
         final boolean mapExists = (mapFile != null) && mapFile.exists();
         final long mapSize = mapExists ? mapFile.length() : 0;
 
@@ -1977,8 +2064,7 @@ public class MainActivity extends Activity {
                                                     try { gone = !new File(p).exists(); } catch (Throwable ignored) {}
                                                 }
                                                 if (gone) {
-                                                    Toast.makeText(MainActivity.this,
-                                                        "已删除 " + e.name, Toast.LENGTH_SHORT).show();
+                                                    showToast("已删除 " + e.name);
                                                     if (onDeleted != null) onDeleted.run();
                                                 }
                                             }
@@ -1994,8 +2080,7 @@ public class MainActivity extends Activity {
                             checkingDelete = false;
                             stopDeleteCheckAnimation();
                             dialog.dismiss();
-                            Toast.makeText(MainActivity.this,
-                                "检查失败：" + t.getMessage(), Toast.LENGTH_SHORT).show();
+                            showToast("检查失败：" + t.getMessage());
                         }
                     });
                 }
@@ -2021,8 +2106,7 @@ public class MainActivity extends Activity {
                 doDeleteAudio(e, err);
                 if (err[0] != null) {
                     if (errOut != null && errOut.length > 0) errOut[0] = err[0];
-                    Toast.makeText(MainActivity.this,
-                        "删除失败：" + err[0], Toast.LENGTH_LONG).show();
+                    showToastLong("删除失败：" + err[0]);
                     return;
                 }
                 if (onDone != null) onDone.run();
@@ -2078,6 +2162,8 @@ public class MainActivity extends Activity {
         // 2. 删配套的 .ttsmap + 云端记录（用删除前算好的指纹）
         deleteAuxFiles(e, md5Before);
         log("INFO", "音频已删除：" + e.name);
+        // 封面若锁定在这份音频上，同步解锁
+        unlockCoverIfBelongsTo(mp3PathForMd5);
     }
 
     /** 是否已获得「所有文件访问」权限（Android 11+）。 */
@@ -2135,7 +2221,7 @@ public class MainActivity extends Activity {
         String msg = hint == null
             ? "需要「所有文件访问」权限，请在设置中开启后返回"
             : ("「" + hint + "」需要「所有文件访问」权限，请开启后返回");
-        Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+        showToastLong(msg);
         try {
             Intent intent = new Intent(
                 android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
@@ -2150,7 +2236,7 @@ public class MainActivity extends Activity {
                     android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
                 startActivityForResult(intent, REQUEST_ALL_FILES);
             } catch (Throwable t2) {
-                Toast.makeText(this, "无法打开权限设置", Toast.LENGTH_SHORT).show();
+                showToast("无法打开权限设置");
                 pendingFileAction = null;
                 pendingFileActionHint = null;
             }
@@ -2171,9 +2257,14 @@ public class MainActivity extends Activity {
 
         // 删映射表
         if (mp != null) {
-            File mf = new File(mapPathFor(mp));
+            File mf = findExistingMapFile(mp);
             boolean ok = false;
             try { ok = mf.exists() && mf.delete(); } catch (Throwable ignored) {}
+            // 旧格式残留也顺手清掉，避免留孤儿文件
+            try {
+                File legacy = new File(mapPathLegacy(mp));
+                if (!legacy.equals(mf) && legacy.exists()) legacy.delete();
+            } catch (Throwable ignored) {}
             if (!ok) ok = deleteViaMediaStoreFiles(mf);
             log(ok ? "INFO" : "WARN",
                 (ok ? "映射表已删除：" : "映射表未能删除（可能不存在）：") + mf.getAbsolutePath());
@@ -2249,10 +2340,10 @@ public class MainActivity extends Activity {
                 loadDownloadedAudio(tmp.getAbsolutePath(), real);
                 return;
             }
-            Toast.makeText(this, "这个文件读不到，可能已被删除", Toast.LENGTH_SHORT).show();
+            showToast("这个文件读不到，可能已被删除");
         } catch (Throwable t) {
             logError("从音频库加载失败", t);
-            Toast.makeText(this, "加载失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
+            showToastLong("加载失败：" + t.getMessage());
         }
     }
 
@@ -2516,7 +2607,7 @@ public class MainActivity extends Activity {
     private void downloadMapFromCloud() {
         final File work = mergedAudioFile;
         if (work == null || !work.exists() || work.length() <= 0) {
-            Toast.makeText(this, "当前没有可用的音频", Toast.LENGTH_SHORT).show();
+            showToast("当前没有可用的音频");
             return;
         }
         // 就地切到「下载中」，不弹窗、不离开输入框
@@ -2626,7 +2717,7 @@ public class MainActivity extends Activity {
                 audioSourceText = t;
                 hasExactWordMap = ok;
                 tvStatus.setText("已从云端恢复 ✓  " + t.length() + " 字，高亮精确对齐");
-                Toast.makeText(this, "已从云端下载映射表", Toast.LENGTH_SHORT).show();
+                showToast("已从云端下载映射表");
                 log("INFO", "已从云端恢复原文：" + t.length() + " 字，"
                     + mergedWordBoundaries.size() + " 个词");
                 return true;
@@ -2772,22 +2863,60 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * 映射表路径：跟 mp3 同目录同前缀，但文件名以「.」开头。
+     * 映射表路径：跟 mp3 同目录，文件名以「.」开头（Unix 隐藏文件约定）。
      *
-     * 以点开头是 Unix 的隐藏文件约定，文件管理器默认不显示，目录看起来干净。
      * 例：三体.mp3 → .三体.ttsmap
-     */
-    /**
-     * 映射表路径。
      *
-     * 注意不能用「.」开头的隐藏文件名：Android 11+ 分区存储下，
-     * 隐藏文件用 File API 读会报 EACCES (Permission denied)。
-     * 所以改用普通名字 + 特殊后缀，靠音频库的 .mp3 过滤把它藏起来。
-     * 例：三体.mp3 → 三体.mp3.ttsmap
+     * 为什么要隐藏：Download/EdgeTTS 目录里同时放 mp3 和映射表，
+     * 映射表是附属文件，用户不该在不该看到的地方看到它。
+     *
+     * 注意：Android 11+ 分区存储下，用 File API 读隐藏文件可能报 EACCES。
+     * 但现在映射表的主数据已经嵌在 mp3 的 ID3 标签里（见 Mp3Tag），
+     * 这里读不到也不影响高亮，交给内嵌标签兜底即可。
      */
     private static String mapPathFor(String mp3Path) {
         if (mp3Path == null) return null;
+        return mapPathHidden(mp3Path);
+    }
+
+    /** 隐藏式的映射表路径：三体.mp3 → 同目录/.三体.ttsmap */
+    private static String mapPathHidden(String mp3Path) {
+        if (mp3Path == null) return null;
+        File mp3 = new File(mp3Path);
+        String name = mp3.getName();
+        // 去掉 .mp3 后缀，得到「三体」
+        int dot = name.toLowerCase(Locale.US).lastIndexOf(".mp3");
+        if (dot > 0) name = name.substring(0, dot);
+        String hidden = "." + name + ".ttsmap";
+        File parent = mp3.getParentFile();
+        return parent == null ? hidden : new File(parent, hidden).getAbsolutePath();
+    }
+
+    /**
+     * 旧格式的映射表路径：三体.mp3 → 三体.mp3.ttsmap
+     * 只为兼容历史上已经生成的文件，新文件一律用隐藏式。
+     */
+    private static String mapPathLegacy(String mp3Path) {
+        if (mp3Path == null) return null;
         return mp3Path + ".ttsmap";
+    }
+
+    /**
+     * 找到实际存在的映射表文件：优先隐藏式，其次旧格式。
+     * 两者都没有则返回隐藏式路径（供新建用）。
+     */
+    private static File findExistingMapFile(String mp3Path) {
+        String hidden = mapPathHidden(mp3Path);
+        if (hidden != null) {
+            File h = new File(hidden);
+            if (h.exists() && h.length() > 0) return h;
+        }
+        String legacy = mapPathLegacy(mp3Path);
+        if (legacy != null) {
+            File l = new File(legacy);
+            if (l.exists() && l.length() > 0) return l;
+        }
+        return hidden == null ? null : new File(hidden);
     }
 
     /**
@@ -2796,59 +2925,95 @@ public class MainActivity extends Activity {
      * 存原文是关键：以后从音频库加载时，直接把文本框换成这份原文，
      * 高亮和朗读就绝对对齐了，不用管用户当时文本框里是什么。
      */
-    private boolean saveWordMap(String mp3Path, int totalDurationMs, int textLen, String fullText) {
-        if (mp3Path == null || mergedWordBoundaries.isEmpty()) return false;
+    /**
+     * 构造映射表的纯文本内容（.ttsmap 格式）。
+     *
+     * 格式：
+     *   第一行：时长|文本长度|文本指纹|原文Base64
+     *   后续行：startMs,endMs,charPos
+     *
+     * 抽成独立方法，是因为这份文本要写三个地方（本地文件 / mp3 标签 / 云端），
+     * 三处必须完全一致，不能各写各的。
+     *
+     * @return 映射表文本；词表为空时返回 null
+     */
+    private String buildWordMapText(int totalDurationMs, int textLen, String fullText) {
+        if (mergedWordBoundaries.isEmpty()) return null;
+        StringBuilder sb = new StringBuilder();
+        String b64 = "";
+        try {
+            b64 = android.util.Base64.encodeToString(
+                (fullText == null ? "" : fullText).getBytes("UTF-8"),
+                android.util.Base64.NO_WRAP);
+        } catch (Throwable ignored) {}
+        sb.append(totalDurationMs).append('|')
+          .append(textLen).append('|')
+          .append(textHash(fullText)).append('|')
+          .append(b64).append('\n');
+        for (long[] wb : mergedWordBoundaries) {
+            sb.append(wb[0]).append(',').append(wb[1]).append(',').append(wb[2]).append('\n');
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 把映射表写成隐藏式伴生文件（.三体.ttsmap）。
+     *
+     * 写入失败不算致命：真正的主数据会嵌进 mp3 标签里。
+     * 但保留这份文件是因为「生成前查重」要读它比对文本指纹。
+     */
+    private boolean writeWordMapFile(String mp3Path, String mapText) {
+        if (mp3Path == null || mapText == null) return false;
         java.io.PrintWriter pw = null;
         try {
             String mp = mapPathFor(mp3Path);
             File f = new File(mp);
             pw = new java.io.PrintWriter(new java.io.OutputStreamWriter(
                 new FileOutputStream(f), "UTF-8"));
-
-            // 第一行：时长|文本长度|文本指纹|原文Base64（原文里可能有换行，必须编码）
-            String b64 = "";
-            try {
-                b64 = android.util.Base64.encodeToString(
-                    (fullText == null ? "" : fullText).getBytes("UTF-8"),
-                    android.util.Base64.NO_WRAP);
-            } catch (Throwable ignored) {}
-            pw.println(totalDurationMs + "|" + textLen + "|" + textHash(fullText) + "|" + b64);
-
-            for (long[] wb : mergedWordBoundaries) {
-                pw.println(wb[0] + "," + wb[1] + "," + wb[2]);
-            }
+            pw.print(mapText);
             pw.flush();
-            log("INFO", "映射表已保存：" + mp + "（" + mergedWordBoundaries.size()
-                + " 个词，含原文 " + textLen + " 字）");
-
-            // 同步一份到云端（后台线程，失败不影响本地）
-            final File mp3F = new File(mp3Path);
-            final File mapF = f;
-            final int fTextLen = textLen;
-            final String fText = fullText;
-            new Thread(new Runnable() {
-                @Override public void run() {
-                    try {
-                        String md5 = MapCloud.fileMd5(mp3F);
-                        if (md5 == null) { log("WARN", "算不出音频指纹，跳过云端同步"); return; }
-                        saveAudioMd5(mp3F.getAbsolutePath(), md5);   // 存本地，供以后查找
-                        String mapContent = MapCloud.readFile(mapF);
-                        MapCloud.upload(MainActivity.this, md5, mp3F.getName(),
-                            fTextLen, fText, mapContent);
-                    } catch (Throwable t) {
-                        log("WARN", "云端同步异常: " + t.getMessage());
-                    }
-                }
-            }, "tts-cloud-upload").start();
-
+            log("INFO", "本地映射表已写入：" + mp + "（" + mergedWordBoundaries.size() + " 个词）");
             return true;
         } catch (Throwable t) {
-            log("WARN", "保存映射表失败: " + t.getMessage());
+            log("WARN", "写本地映射表失败: " + t.getMessage());
             return false;
         } finally {
             if (pw != null) try { pw.close(); } catch (Throwable ignored) {}
         }
     }
+
+    /**
+     * 把映射表上传云端，用传入的 mp3 计算指纹。
+     *
+     * 必须在 mp3 嵌入标签之后调用 —— 否则算出的 md5 和实际文件对不上，
+     * 以后按指纹查云端永远查不到。
+     */
+    private void uploadWordMapToCloud(final String mp3Path, final String mapText) {
+        if (mp3Path == null || mapText == null) return;
+        final int fTextLen = etInput.getText().length();
+        final String fText = etInput.getText().toString();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    final File mp3F = new File(mp3Path);
+                    String md5 = MapCloud.fileMd5(mp3F);
+                    if (md5 == null) {
+                        log("WARN", "算不出音频指纹，跳过云端同步");
+                        return;
+                    }
+                    log("INFO", "云端同步用指纹：" + md5 + "（文件 "
+                        + (mp3F.length() / 1024) + " KB，含标签）");
+                    boolean ok = MapCloud.upload(MainActivity.this, md5, mp3F.getName(),
+                        fTextLen, fText, mapText);
+                    log(ok ? "INFO" : "WARN",
+                        (ok ? "映射表已上传云端：" : "上传云端失败：") + mp3F.getName());
+                } catch (Throwable t) {
+                    log("WARN", "云端同步异常: " + t.getMessage());
+                }
+            }
+        }, "tts-cloud-upload").start();
+    }
+
 
     /**
      * 读取映射表并加载到 mergedWordBoundaries。
@@ -2869,12 +3034,37 @@ public class MainActivity extends Activity {
         if (outOriginalText != null) outOriginalText[0] = null;
         if (mp3Path == null) return false;
 
-        String mp = mapPathFor(mp3Path);
-        File f = new File(mp);
-        if (!f.exists() || f.length() == 0) {
-            log("INFO", "没有映射表，只能按时间比例估算高亮：" + mp);
+        // 先看 mp3 里有没有内嵌映射表：
+        // 有就补一份 .ttsmap 出来，让下面原有的文件解析逻辑照常工作。
+        // 这样「只有内嵌标签、没有伴生文件」的 mp3 也能精确高亮。
+        boolean embeddedFound = false;
+        try {
+            TaggedMap.Resolved resolved = TaggedMap.resolve(mp3Path);
+            if (resolved.found()) {
+                embeddedFound = true;
+                log("INFO", "映射表来源：" + resolved.source
+                    + "（标签 " + (resolved.tagLength / 1024) + " KB）");
+                if ("内嵌标签".equals(resolved.source)) {
+                    TaggedMap.materializeSidecar(mp3Path);
+                }
+            }
+        } catch (Throwable t) {
+            log("WARN", "读内嵌标签失败: " + t.getMessage());
+        }
+
+        // 找实际存在的映射表文件：隐藏式优先，回退旧格式
+        File f = findExistingMapFile(mp3Path);
+        if (f == null || !f.exists() || f.length() == 0) {
+            if (embeddedFound) {
+                // 内嵌标签有内容，但落盘补档失败（权限/分区存储），
+                // 这时直接用内存里的内容解析，不再依赖文件
+                return loadWordMapFromText(embeddedTextOf(mp3Path), outOriginalText);
+            }
+            log("INFO", "没有映射表，只能按时间比例估算高亮：" + mapPathFor(mp3Path));
             return false;
         }
+        log("INFO", "映射表文件：" + f.getAbsolutePath()
+            + "（" + (f.length() / 1024) + " KB）");
 
         java.io.BufferedReader br = null;
         try {
@@ -2914,6 +3104,65 @@ public class MainActivity extends Activity {
             return !mergedWordBoundaries.isEmpty();
         } catch (Throwable t) {
             log("WARN", "读取映射表失败: " + t.getMessage());
+            return false;
+        } finally {
+            if (br != null) try { br.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** 从 mp3 内嵌标签里取映射表纯文本；没有返回 null。 */
+    private static String embeddedTextOf(String mp3Path) {
+        try {
+            TaggedMap.Resolved r = TaggedMap.resolve(mp3Path);
+            return r.found() ? r.mapText : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * 直接用内存里的映射表文本解析（不依赖 .ttsmap 文件）。
+     *
+     * 为什么需要：Android 11+ 分区存储下，往 Download 目录写隐藏文件可能失败，
+     * 但映射表明明就嵌在 mp3 里。这时不该因为「文件写不出来」就说没有映射表。
+     */
+    private boolean loadWordMapFromText(String mapText, final String[] outOriginalText) {
+        if (mapText == null || mapText.trim().isEmpty()) return false;
+        java.io.BufferedReader br = null;
+        try {
+            br = new java.io.BufferedReader(new java.io.StringReader(mapText));
+            String head = br.readLine();
+            if (head == null) return false;
+            String[] hp = head.split("\\|", -1);
+            int durMs = 0;
+            String originalText = null;
+            if (hp.length >= 1) durMs = (int) Math.min(Integer.MAX_VALUE, parseLongSafe(hp[0], 0));
+            if (hp.length >= 4 && hp[3] != null && hp[3].length() > 0) {
+                try {
+                    byte[] raw = android.util.Base64.decode(hp[3], android.util.Base64.NO_WRAP);
+                    originalText = new String(raw, "UTF-8");
+                } catch (Throwable ignored) {}
+            }
+            mergedTotalDurationMs = durMs;
+
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (line.length() == 0) continue;
+                String[] p3 = line.split(",");
+                if (p3.length < 3) continue;
+                mergedWordBoundaries.add(new long[]{
+                    parseLongSafe(p3[0], 0),
+                    parseLongSafe(p3[1], 0),
+                    parseLongSafe(p3[2], 0)
+                });
+            }
+            if (outOriginalText != null) outOriginalText[0] = originalText;
+            log("INFO", "映射表已从内嵌标签解析（不依赖文件）："
+                + mergedWordBoundaries.size() + " 个词，时长 " + durMs + "ms，原文 "
+                + (originalText == null ? "缺失" : originalText.length() + " 字"));
+            return !mergedWordBoundaries.isEmpty();
+        } catch (Throwable t) {
+            log("WARN", "解析内嵌映射表失败: " + t.getMessage());
             return false;
         } finally {
             if (br != null) try { br.close(); } catch (Throwable ignored) {}
@@ -3002,13 +3251,13 @@ public class MainActivity extends Activity {
                     final String[] origText = new String[1];
                     String lookupPathTmp = null;
                     if (realPath != null && realPath.length() > 0) {
-                        File rmf = new File(mapPathFor(realPath));
+                        File rmf = findExistingMapFile(realPath);
                         if (rmf.exists() && rmf.length() > 0) {
                             lookupPathTmp = realPath;
                         }
                     }
                     if (lookupPathTmp == null) {
-                        File cmf = new File(mapPathFor(path));
+                        File cmf = findExistingMapFile(path);
                         if (cmf.exists() && cmf.length() > 0) lookupPathTmp = path;
                         else lookupPathTmp = (realPath != null && realPath.length() > 0) ? realPath : path;
                     }
@@ -3017,6 +3266,10 @@ public class MainActivity extends Activity {
                     final boolean mapOk = loadWordMap(lookupPath, origText);
                     log("INFO", "映射表查找路径：" + mapPathFor(lookupPath)
                         + "（" + (mapOk ? "命中" : "未命中") + "）");
+
+                    // 顺手把这份 mp3 自带的封面读出来，加载完显示到转盘上。
+                    // 传入原文，用于记录「这份封面属于哪份文档」，供后续解锁判断
+                    loadCoverFromAudio(lookupPath, origText[0]);
 
                     // 记住真实位置：映射表要写回这里，下次就能直接本地命中
                     loadedSourcePath = (realPath != null && realPath.length() > 0)
@@ -3131,14 +3384,40 @@ public class MainActivity extends Activity {
             time = logTimeFmt.format(new Date());
             logBuffer.append("[").append(time).append("] [").append(level).append("] ")
                 .append(msg).append("\n");
+            // 大文件合成会产生海量日志，必须截断，否则越用越占内存
+            if (logBuffer.length() > TextLimits.MAX_LOG_CHARS) {
+                int cut = logBuffer.length() - TextLimits.MAX_LOG_CHARS / 2;
+                // 从换行处切，避免切出半行
+                int nl = logBuffer.indexOf("\n", cut);
+                if (nl > 0) cut = nl + 1;
+                logBuffer.delete(0, cut);
+                logBuffer.insert(0, "[日志过长，已丢弃前 " + cut + " 字符]\n");
+            }
         }
-        android.util.Log.d("EdgeTTSLog", level + ": " + msg);
+        // android.util.Log 在 release 包里也有限制，超长消息会截断，这里主动限制
+        String forSysLog = msg.length() > 2000 ? msg.substring(0, 2000) + "…" : msg;
+        android.util.Log.d("EdgeTTSLog", level + ": " + forSysLog);
     }
 
     private void logError(String msg, Throwable t) {
         StringWriter sw = new StringWriter();
         t.printStackTrace(new PrintWriter(sw));
         log("ERROR", msg + "\n" + sw.toString());
+    }
+
+    // ======================= Toast（统一定位） =======================
+
+    /**
+     * 短提示：贴在文本输入框内部的下边缘。
+     * 所有 Toast 都走这两个方法，位置才能统一。
+     */
+    private void showToast(CharSequence msg) {
+        ToastUtil.show(this, etInput, msg, Toast.LENGTH_SHORT);
+    }
+
+    /** 长提示：位置同上，显示更久。 */
+    private void showToastLong(CharSequence msg) {
+        ToastUtil.show(this, etInput, msg, Toast.LENGTH_LONG);
     }
 
     // ======================= 生命周期 =======================
@@ -3188,6 +3467,26 @@ public class MainActivity extends Activity {
         updateUiState(false);
     }
 
+    /**
+     * 覆盖 Activity 状态保存：不把任何大对象塞进 Bundle。
+     *
+     * 为什么必须这样：Android 传给 Activity 的 Bundle 走 Binder，
+     * 事务上限只有 1MB。EditText 默认会把整段文本存进去，
+     * 导入几十万字后一旦发生「屏幕旋转 / 分屏 / 内存不足被系统回收重建」，
+     * 就会抛 TransactionTooLargeException 直接崩溃。
+     *
+     * 文本本身由 saveSession() 持久化到 SharedPreferences，重建时能恢复，
+     * 所以这里只要留空即可。
+     */
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        try {
+            // 不调用 super，避免 View 层级把文本等内容写进 Bundle
+            // 只保存极少量的必要状态
+            outState.putBoolean("dsh_kept_alive", true);
+        } catch (Throwable ignored) {}
+    }
+
     @Override
     protected void onPause() {
         super.onPause();
@@ -3198,6 +3497,13 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         saveSession();
         stopAll();
+        // 释放封面转盘的旋转动画，避免 Activity 销毁后动画仍在跑
+        if (coverPanel != null) {
+            try { coverPanel.release(); } catch (Throwable ignored) {}
+            coverPanel = null;
+        }
+        // 清掉可能还在显示的提示浮层，避免延时任务持有 Activity 引用
+        try { ToastUtil.release(); } catch (Throwable ignored) {}
         File[] files = getExternalCacheDir().listFiles();
         if (files != null) {
             for (File f : files) {
@@ -3230,9 +3536,34 @@ public class MainActivity extends Activity {
         btnImportTxt  = (Button)   findViewById(R.id.btnImportTxt);
         btnPreview    = (Button)   findViewById(R.id.btnPreview);
         btnLog        = (Button)   findViewById(R.id.btnLog);
+        setupCoverPanel();
+        setupAudioMetaButton();
         tvStatus      = (TextView) findViewById(R.id.tvStatus);
         progressBar   = (ProgressBar) findViewById(R.id.progressBar);
         tvTime        = (TextView) findViewById(R.id.tvTime);
+    }
+
+    /**
+     * 「朗读文本」左侧的三横按钮 —— 点开歌曲信息面板。
+     * 面板里改一个字就自动存盘，导出 mp3 时由 Mp3Tag 写进文本帧。
+     */
+    private void setupAudioMetaButton() {
+        try {
+            View btn = findViewById(R.id.btnAudioMeta);
+            if (btn == null) return;
+            btn.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    AudioMetaPanel.show(MainActivity.this, new Runnable() {
+                        @Override public void run() {
+                            // 面板每存一次都回调，这里只在状态栏给个轻提示，不弹 Toast 打扰
+                            if (tvStatus != null) tvStatus.setText("歌曲信息已保存");
+                        }
+                    });
+                }
+            });
+        } catch (Throwable t) {
+            log("WARN", "初始化歌曲信息按钮失败: " + t.getMessage());
+        }
     }
 
     /** 播放/生成期间文本框的总开关：true=允许编辑。 */
@@ -3284,6 +3615,11 @@ public class MainActivity extends Activity {
     private static final String K_IMPORT_NAME     = "session_import_name";
     /** 导入时的文本快照，用于判断文本有没有被改过（改过就不能再沿用旧文件名）。 */
     private static final String K_IMPORT_SNAPSHOT = "session_import_snapshot";
+    /**
+     * 导入文本的指纹（代替全文存进 SharedPreferences）。
+     * 全文可能几十万字，存进去会让 XML 膨胀到几 MB。
+     */
+    private static final String K_IMPORT_HASH = "session_import_hash";
 
     /**
      * 导入标题映射表：「文本指纹 → 标题」。
@@ -3789,6 +4125,12 @@ public class MainActivity extends Activity {
         btnLog.setOnClickListener(new View.OnClickListener() {
 				@Override public void onClick(View v) { showLogDialog(); }
 			});
+        // 圆形封面转盘：点它选图 / 换图 / 删图
+        if (coverBox != null) {
+            coverBox.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { onPickCoverClicked(); }
+            });
+        }
         // 状态框点击 → 打开音频库
         if (tvStatus != null) {
             tvStatus.setOnClickListener(new View.OnClickListener() {
@@ -3882,6 +4224,16 @@ public class MainActivity extends Activity {
         try {
             mp.start();
             setPlayerState(PlayerState.PLAYING);
+            // 暂停期间音频没动、封面也没动，但两者累计进度要对齐：
+            // 用当前播放位置重算角度，保证这一首放完封面还是回正的
+            final int posMs = mp.getCurrentPosition();
+            Runnable sync = new Runnable() {
+                @Override public void run() {
+                    if (coverPanel != null) coverPanel.syncToPosition(posMs);
+                }
+            };
+            if (Looper.myLooper() == Looper.getMainLooper()) sync.run();
+            else uiHandler.post(sync);
             startCursorFollow();
             boolean mergedMode = (mergedAudioFile != null && mergedAudioFile.exists());
             if (mergedMode) {
@@ -3901,6 +4253,56 @@ public class MainActivity extends Activity {
     private void setPlayerState(PlayerState s) {
         playerState = s;
         refreshPlayButton();
+        updateCoverRotation();
+    }
+
+    /** 按播放状态同步封面转盘旋转：播放中转，暂停/停止定格。 */
+    private void updateCoverRotation() {
+        if (coverPanel == null) return;
+        Runnable r = new Runnable() {
+            @Override public void run() {
+                if (coverPanel != null) {
+                    coverPanel.updateRotation(playerState == PlayerState.PLAYING);
+                }
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) r.run();
+        else uiHandler.post(r);
+    }
+
+    /**
+     * 按音频总时长设定封面每圈时长，使播放到末尾时封面恰好回到 0°。
+     *
+     * 算法（8 秒一圈为基准）：
+     *   circles = max(1, floor(durationSec / 8))
+     *   spinSeconds = durationSec / circles
+     *
+     * 24 秒的歌 → 3 圈，每圈 8 秒 → 播完 3 圈正好回正；
+     * 10 秒的歌 → 1 圈，每圈 10 秒 → 播完 1 圈回正。
+     */
+    private void setCoverSpinByDuration(final int durationMs) {
+        if (coverPanel == null) return;
+        Runnable r = new Runnable() {
+            @Override public void run() {
+                if (coverPanel != null) coverPanel.setAudioDuration(durationMs);
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) r.run();
+        else uiHandler.post(r);
+    }
+
+    /** 初始化圆形封面转盘。 */
+    private void setupCoverPanel() {
+        try {
+            coverBox = findViewById(R.id.coverBox);
+            CircleImageView ivCover = (CircleImageView) findViewById(R.id.ivCover);
+            TextView tvCoverHint = (TextView) findViewById(R.id.tvCoverHint);
+            if (coverBox == null || ivCover == null || tvCoverHint == null) return;
+            coverPanel = new CoverPanel(this, coverBox, ivCover, tvCoverHint);
+            coverPanel.refresh();
+        } catch (Throwable t) {
+            log("WARN", "封面转盘初始化失败: " + t.getMessage());
+        }
     }
 
     /** 按当前播放器状态刷新「播放 / 暂停 / 续播」按钮。 */
@@ -3922,6 +4324,221 @@ public class MainActivity extends Activity {
         };
         if (Looper.myLooper() == Looper.getMainLooper()) r.run();
         else uiHandler.post(r);
+    }
+
+    // ======================= 封面 =======================
+
+    /**
+     * 导入新文本后处理封面。
+     *
+     * 规则：
+     *   - 封面没锁（用户自己的图）→ 保持不变
+     *   - 封面锁定（来自已加载的 mp3）→ 只有「文件名和内容都与那份 mp3 不一致」
+     *     才解锁，变成可修改；否则继续锁定（还是同一份文档，封面不该动）
+     */
+    private void onNewDocumentImported(String newTitle, String newText) {
+        if (!coverLockedToAudio) {
+            // 没锁定：用户自己的封面，导入新文本不该动它
+            return;
+        }
+        final boolean titleDiffers = !sameString(newTitle, coverLockedStem);
+        final boolean contentDiffers = !sameString(
+            (newText == null ? null : textHash(newText)), coverLockedTextHash);
+
+        if (titleDiffers && contentDiffers) {
+            log("INFO", "导入的是另一份文档（标题/内容都不同），解锁封面");
+            unlockCoverAndRestore();
+        } else {
+            log("INFO", "导入的文本仍属于当前音频（标题"
+                + (titleDiffers ? "不同" : "相同") + "，内容"
+                + (contentDiffers ? "不同" : "相同") + "），封面保持锁定");
+        }
+    }
+
+    /** 两个字符串是否「都有值且相等」。null / 空串都算不相等。 */
+    private static boolean sameString(String a, String b) {
+        return a != null && !a.isEmpty() && b != null && !b.isEmpty() && a.equals(b);
+    }
+
+    /**
+     * 解除封面锁定，并恢复成「用户设置的封面 / 插入封面文字」。
+     * 在「换了一份新文档」或「原来那份 mp3 被删了」时调用。
+     */
+    private void unlockCoverAndRestore() {
+        coverLockedToAudio = false;
+        coverLockedStem = null;
+        coverLockedTextHash = null;
+        resetCoverForNewDocument();
+    }
+
+    /**
+     * 某份 mp3 被删除后，如果封面正是锁定在它身上，就解锁。
+     * 否则转盘会一直挂着一张已经不存在音频的封面。
+     *
+     * 删除动作通常在子线程，这里统一切回主线程再改 UI。
+     */
+    private void unlockCoverIfBelongsTo(final String deletedMp3Path) {
+        if (!coverLockedToAudio || deletedMp3Path == null) return;
+        String fileName = new File(deletedMp3Path).getName();
+        int dot = fileName.toLowerCase(Locale.US).lastIndexOf(".mp3");
+        String stem = dot > 0 ? fileName.substring(0, dot) : fileName;
+        if (!stem.equals(coverLockedStem)) return;
+        log("INFO", "锁定的音频已删除，解锁封面：" + stem);
+        Runnable r = new Runnable() {
+            @Override public void run() { unlockCoverAndRestore(); }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) r.run();
+        else uiHandler.post(r);
+    }
+
+    /**
+     * 切换到新文档时重置封面显示。
+     *
+     * 场景：从音频库加载了《三体》的 mp3（转盘显示三体的封面），
+     * 然后导入了一份全新的 txt。这时转盘不该还挂着三体的封面。
+     *
+     * 处理策略：
+     *   - 音频库临时显示的内嵌封面 → 丢弃
+     *   - 用户自己设置过的封面（cover.jpg）→ 保留，继续显示
+     *   - 都没有 → 回到「插入封面」文字
+     */
+    private void resetCoverForNewDocument() {
+        if (coverPanel == null) return;
+        try {
+            if (CoverUtil.hasCover(this)) {
+                // 用户设置过封面：保留它，只是把临时显示的内嵌封面换回来
+                coverPanel.refresh();
+                log("INFO", "切换文档：恢复用户设置的封面");
+            } else {
+                // 没有用户封面：直接回到「插入封面」文字形态
+                coverPanel.showHint();
+                log("INFO", "切换文档：封面恢复初始状态");
+            }
+        } catch (Throwable t) {
+            log("WARN", "重置封面失败: " + t.getMessage());
+        }
+    }
+
+    /**
+     * 从加载的 mp3 里取出封面并显示到转盘。
+     *
+     * 逻辑：
+     *   mp3 自带封面 → 显示它，并「锁定」封面（这张图是音频自带的，不能改）
+     *   mp3 没封面   → 退回到「用户已设置的封面」或「插入封面」文字，不锁定
+     *
+     * @param mp3Path    被加载的 mp3
+     * @param loadedText 这份 mp3 对应的原文（来自映射表，可能为 null）
+     */
+    private void loadCoverFromAudio(final String mp3Path, final String loadedText) {
+        if (mp3Path == null) return;
+        // 先在调用线程算好身份信息（子线程里不要碰 UI 之外的可变状态）
+        String fileName = new File(mp3Path).getName();
+        int dot = fileName.toLowerCase(Locale.US).lastIndexOf(".mp3");
+        final String stem = dot > 0 ? fileName.substring(0, dot) : fileName;
+        final String textHashVal = (loadedText == null) ? null : textHash(loadedText);
+
+        new Thread(new Runnable() {
+            @Override public void run() {
+                byte[] embedded = null;
+                try {
+                    File f = new File(mp3Path);
+                    if (f.exists() && f.length() > 0) {
+                        Mp3Tag.Tags tags = Mp3Tag.read(f);
+                        if (tags.cover != null && tags.cover.length > 0) {
+                            embedded = tags.cover;
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                final byte[] img = embedded;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (coverPanel == null) return;
+                        if (img != null) {
+                            coverPanel.showCover(img);
+                            // 锁定：这张封面属于这份 mp3，不允许修改
+                            coverLockedToAudio = true;
+                            coverLockedStem = stem;
+                            coverLockedTextHash = textHashVal;
+                            log("INFO", "已显示 mp3 内嵌封面（"
+                                + (img.length / 1024) + " KB），封面已锁定");
+                        } else {
+                            // 这份 mp3 没封面，回到用户设置的封面或文字，不锁定
+                            coverLockedToAudio = false;
+                            coverLockedStem = null;
+                            coverLockedTextHash = null;
+                            coverPanel.refresh();
+                        }
+                    }
+                });
+            }
+        }, "tts-cover-read").start();
+    }
+
+    /** 点封面转盘：锁定时只提示不改，否则选图 / 换图 / 删图。 */
+    private void onPickCoverClicked() {
+        // 封面来自已加载的 mp3 时，这张图是音频自带的一部分，不允许修改。
+        // 不做静默忽略：给一句短提示，否则用户会以为按钮坏了。
+        if (coverLockedToAudio) {
+            log("INFO", "封面已锁定为当前音频自带封面，忽略点击");
+            showToast("这张封面来自当前音频，不能修改");
+            return;
+        }
+        if (playerState != PlayerState.IDLE) {
+            showToast("播放中不能改封面，请先停止");
+            return;
+        }
+        if (CoverUtil.hasCover(this)) {
+            showConfirmDialog(
+                "已有封面",
+                "当前已经设置过封面图了。\n要重新选一张，还是删掉现有的？",
+                "删除封面",
+                new Runnable() {
+                    @Override public void run() {
+                        CoverUtil.clearCover(MainActivity.this);
+                        if (coverPanel != null) coverPanel.showHint();
+                        showToast("封面已删除");
+                        log("INFO", "封面已删除");
+                    }
+                },
+                "重新选择",
+                new Runnable() {
+                    @Override public void run() { launchCoverPicker(); }
+                });
+            return;
+        }
+        launchCoverPicker();
+    }
+
+    /** 唤起系统图片选择器。 */
+    private void launchCoverPicker() {
+        if (!CoverPicker.launch(this, REQUEST_PICK_COVER)) {
+            showToastLong("无法打开图片选择器");
+            return;
+        }
+        tvStatus.setText("选择一张图片作为封面（会自动压缩）");
+    }
+
+    /** 选完图后压缩保存。 */
+    private void onCoverPicked(final android.net.Uri uri) {
+        tvStatus.setText("正在处理封面图片…");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                CoverPicker.handleResult(MainActivity.this, uri, new CoverPicker.Callback() {
+                    @Override public void onCoverApplied(final boolean ok, final String message) {
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() {
+                                tvStatus.setText(message);
+                                if (ok) showToast(message);
+                                else showToastLong(message);
+                                log(ok ? "INFO" : "WARN", "封面：" + message);
+                                // 立刻刷新转盘：新图直接显示出来
+                                if (ok && coverPanel != null) coverPanel.refresh();
+                            }
+                        });
+                    }
+                });
+            }
+        }, "tts-cover").start();
     }
 
     // ======================= 导入 TXT =======================
@@ -4129,8 +4746,7 @@ public class MainActivity extends Activity {
 									@Override public void run() {
 										updateUiState(false);
 										tvStatus.setText("没有声音：" + reason);
-										Toast.makeText(MainActivity.this,
-													   "试听没有声音，原因见下方状态栏", Toast.LENGTH_LONG).show();
+										showToastLong("试听没有声音，原因见下方状态栏");
 									}
 								});
 							return;
@@ -4158,9 +4774,7 @@ public class MainActivity extends Activity {
 										updateUiState(false);
 										String sn = getSelectedShortName();
 										tvStatus.setText("该音色已下架，请换一个");
-										Toast.makeText(MainActivity.this,
-													   "音色不可用：" + sn + "\n请从列表里选另一个",
-													   Toast.LENGTH_LONG).show();
+										showToastLong("音色不可用：" + sn + "\n请从列表里选另一个");
 									}
 								});
 							return;
@@ -4170,7 +4784,7 @@ public class MainActivity extends Activity {
 								@Override public void run() {
 									updateUiState(false);
 									tvStatus.setText("试听失败：" + t.getMessage());
-									Toast.makeText(MainActivity.this, "试听失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
+									showToastLong("试听失败：" + t.getMessage());
 								}
 							});
 					}
@@ -4184,13 +4798,23 @@ public class MainActivity extends Activity {
     private void startSynthesizeAndPlay() {
         // 占位提示不能被当成朗读内容
         if (showingLostPlaceholder) {
-            Toast.makeText(this, "请先输入或导入文本", Toast.LENGTH_SHORT).show();
+            showToast("请先输入或导入文本");
             return;
         }
         final String text = etInput.getText().toString();
         if (text.trim().isEmpty()) {
-            Toast.makeText(this, "请先输入或导入文本", Toast.LENGTH_SHORT).show();
+            showToast("请先输入或导入文本");
             return;
+        }
+
+        // 先看工作量：文字量大时明确告知预计时长和耗时，避免用户干等
+        final int minutes = TextLimits.estimateAudioMinutes(text.length());
+        if (TextLimits.needsWarning(text.length())) {
+            final String hint = "这段文本约 " + TextLimits.fmt(text.length()) + " 字，"
+                + "预计音频 " + TextLimits.fmtMinutes(minutes) + "，"
+                + "生成需要几分钟，请耐心等待。";
+            log("INFO", "长文本提示：" + hint);
+            showToastLong(hint);
         }
 
         // ===== 生成前冲突检查 =====
@@ -4252,7 +4876,14 @@ public class MainActivity extends Activity {
 						io.github.whitemagic2014.tts.bean.Voice voice = findVoiceByName(shortName);
 						log("INFO", "音色：" + voice.getShortName() + " / " + voice.getLocale());
 
-						List<String> pieces = splitText(text);
+						// 用带检查的版本：段数超限直接中止，不让它慢慢把内存和存储吃光
+						List<String> pieces = splitTextChecked(text);
+						if (pieces == null) {
+							runOnUiThread(new Runnable() {
+								@Override public void run() { updateUiState(false); }
+							});
+							return;
+						}
 						final int total = pieces.size();
 						// 预计算每个 piece 在原文里的起始 offset
 						List<Integer> offsets = new ArrayList<Integer>(total);
@@ -4328,9 +4959,7 @@ public class MainActivity extends Activity {
 											@Override public void run() {
 												updateUiState(false);
 												tvStatus.setText("没有声音，已停止：" + reason);
-												Toast.makeText(MainActivity.this,
-															   "第一段没有声音，已停止转换，原因见下方状态栏",
-															   Toast.LENGTH_LONG).show();
+												showToastLong("第一段没有声音，已停止转换，原因见下方状态栏");
 											}
 										});
 								}
@@ -4454,9 +5083,7 @@ public class MainActivity extends Activity {
 										if (failedCount > 0) {
 											tvStatus.setText("生成完成 ✓  " + chunks.size() + " 段（"
 												+ failedCount + " 段失败已跳过）");
-											Toast.makeText(MainActivity.this,
-												"有 " + failedCount + " 段生成失败，已跳过：第 " + failedList + " 段",
-												Toast.LENGTH_LONG).show();
+											showToastLong("有 " + failedCount + " 段生成失败，已跳过：第 " + failedList + " 段");
 										} else {
 											tvStatus.setText("生成完成 ✓  共 " + chunks.size() + " 段  —  点「朗读」或「下载」");
 										}
@@ -4488,9 +5115,7 @@ public class MainActivity extends Activity {
 										updateUiState(false);
 										String sn = getSelectedShortName();
 										tvStatus.setText("该音色已下架，请换一个");
-										Toast.makeText(MainActivity.this,
-													   "该音色已下架，请从下拉列表里选另一个，或点「刷新」拉最新列表",
-													   Toast.LENGTH_LONG).show();
+										showToastLong("该音色已下架，请从下拉列表里选另一个，或点「刷新」拉最新列表");
 									}
 								});
 							return;
@@ -4500,7 +5125,7 @@ public class MainActivity extends Activity {
 								@Override public void run() {
 									updateUiState(false);
 									tvStatus.setText("转换失败：" + t.getMessage());
-									Toast.makeText(MainActivity.this, "失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
+									showToastLong("失败：" + t.getMessage());
 								}
 							});
 					}
@@ -4559,6 +5184,33 @@ public class MainActivity extends Activity {
             }
         }
         return finalPieces;
+    }
+
+    /**
+     * 分段并检查结果规模。
+     *
+     * 大文本分段会产生大量临时对象，段数过多还会导致：
+     *   - 逐段合成耗时极长
+     *   - chunks 里累积的临时 mp3 占满存储
+     *   - 合并时 collectChunkBytes 一次性读进内存（几十 MB）
+     *
+     * 所以在真正开始前先估算，超量就明确告知用户，而不是让 App 慢慢卡死。
+     */
+    private List<String> splitTextChecked(String text) {
+        final List<String> pieces = splitText(text);
+        if (pieces.size() > MAX_SEGMENTS) {
+            final String msg = "文本过长：会分成 " + pieces.size() + " 段，超过上限 "
+                + MAX_SEGMENTS + " 段。\n请拆分后分段合成。";
+            log("WARN", "段数超限：" + pieces.size() + " > " + MAX_SEGMENTS);
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    tvStatus.setText("文本过长，已取消生成");
+                    showToastLong(msg);
+                }
+            });
+            return null;
+        }
+        return pieces;
     }
 
     // ======================= 播放 =======================
@@ -4635,6 +5287,8 @@ public class MainActivity extends Activity {
         previewMode = false;
         currentAction = StopReason.PLAYING;
         setPlayerState(PlayerState.PLAYING);   // 跨段时状态保持 PLAYING
+        // 分段播放时用总时长定转速（各段时长已知，提前设好避免开局用错速度）
+        if (mergedTotalDurationMs > 0) setCoverSpinByDuration(mergedTotalDurationMs);
         updateUiState(true);  // 播放期间标记忙 → 停止按钮可点
         if (currentPlayIndex >= chunks.size()) {
             runOnUiThread(new Runnable() {
@@ -4723,7 +5377,7 @@ public class MainActivity extends Activity {
     private void replay() {
         if (chunks.isEmpty()
             && (mergedAudioFile == null || !mergedAudioFile.exists())) {
-            Toast.makeText(this, "没有可播放的音频", Toast.LENGTH_SHORT).show();
+            showToast("没有可播放的音频");
             return;
         }
 
@@ -4792,7 +5446,7 @@ public class MainActivity extends Activity {
         // 全都没了
         log("WARN", "音频文件已不存在，无法播放：" + (mergedAudioFile == null
             ? "mergedAudioFile=null" : mergedAudioFile.getAbsolutePath() + " 存在=" + mergedAudioFile.exists()));
-        Toast.makeText(this, "音频文件已被清理，请重新从音频库选择", Toast.LENGTH_LONG).show();
+        showToastLong("音频文件已被清理，请重新从音频库选择");
         tvStatus.setText("音频文件已被清理");
         setPlayerState(PlayerState.IDLE);
         updateUiState(false);
@@ -4821,7 +5475,17 @@ public class MainActivity extends Activity {
                             log("INFO", "prepare 完成时处于暂停态，等待续播");
                             return;
                         }
+                        // 按整首歌的真实时长定封面转速，播完正好回正
+                        setCoverSpinByDuration(mp.getDuration());
+                        // 把封面钉回 0° 再开始转：
+                        // setPlayerState(PLAYING) 在 prepare 之前就触发了旋转，
+                        // 若不管它，封面会「抢跑」一小段，歌放完就停在几度上。
+                        // 这里在音频真正开始的那一刻重新计时，末尾才能精确回正。
+                        if (coverPanel != null) {
+                            coverPanel.resetRotation();
+                        }
                         mp.start();
+                        updateCoverRotation();   // PLAYING → 从正位重新开始转
                         log("INFO", "开始播放：时长=" + mp.getDuration() + "ms，"
                             + "WordBoundary=" + mergedWordBoundaries.size() + " 个，"
                             + "音频=" + file.getName() + "，文本=" + etInput.getText().length() + " 字");
@@ -4936,7 +5600,7 @@ public class MainActivity extends Activity {
     }
 
     private void doSave() {
-        if (chunks.isEmpty()) { Toast.makeText(this, "没有可保存的结果", Toast.LENGTH_SHORT).show(); return; }
+        if (chunks.isEmpty()) { showToast("没有可保存的结果"); return; }
 
         // 命名规则统一走 buildOutputBaseName()：
         // 导入的文件且文本没改过 → 用原名；否则用时间戳。
@@ -4972,10 +5636,60 @@ public class MainActivity extends Activity {
 						// 避免「刚导出就退出」导致重启后忘了这是导入的文件
 						rememberOutput(fileAbs, etInput.getText().toString());
 
-						// 把 WordBoundary 映射表存成伴随文件，以后从音频库加载时高亮能精确对齐
+						// ===== 三处写入的顺序非常关键 =====
+						//
+						//   1. 先写本地 .ttsmap + 嵌 mp3 标签（改变 mp3 字节）
+						//   2. 最后才算 md5 上传云端
+						//
+						// 为什么必须这个顺序：嵌入标签会让整个 mp3 的 md5 变化。
+						// 如果按「先上传云端（用旧 md5）→ 再嵌标签」的顺序，
+						// 云端记录的指纹就和新文件对不上了，以后再查永远查不到。
 						if (fileAbs != null && fileAbs.toLowerCase(Locale.US).endsWith(".mp3")) {
-							saveWordMap(fileAbs, mergedTotalDurationMs,
-								etInput.getText().length(), etInput.getText().toString());
+							final String mapText = buildWordMapText(
+								mergedTotalDurationMs,
+								etInput.getText().length(),
+								etInput.getText().toString());
+							if (mapText != null) {
+								// 1) 本地 .ttsmap（隐藏式）
+								boolean localOk = writeWordMapFile(fileAbs, mapText);
+								if (!localOk) {
+									log("WARN", "本地映射表写入失败（不影响内嵌标签）");
+								}
+								// 2) 嵌入 mp3 本体（会改字节，必须在算 md5 之前）
+								//    this 在匿名 Runnable 里指向 Runnable，必须用 MainActivity.this
+								//
+								//    同时写一帧标准 SYLT 同步歌词：PRIV 只有我们的 App 认，
+								//    华为音乐/系统播放器认 SYLT，加上它音频自己就带通用歌词了。
+								byte[] syltFrame = SyltLyrics.buildFrame(
+									etInput.getText().toString(), mergedWordBoundaries, mergedTotalDurationMs);
+								// 还要写一份 LRC 文本进 USLT：
+								// AIMP 等播放器只认 USLT+LRC，只写 SYLT 会「有文字但不滚动」
+								String lrcText = LrcLyrics.buildText(
+									etInput.getText().toString(), mergedWordBoundaries, mergedTotalDurationMs);
+								// 歌曲信息：标题留空就用文件名，其余按用户填的写
+								AudioMeta meta = AudioMeta.load(MainActivity.this);
+								if (meta.title == null || meta.title.trim().isEmpty()) {
+									meta.title = baseName;
+								}
+								boolean embedOk = Mp3Tag.write(new File(fileAbs), mapText,
+									CoverUtil.readCover(MainActivity.this), CoverUtil.coverMime(),
+									syltFrame, lrcText, meta.toFrames());
+								log("INFO", "歌曲信息：标题=" + meta.title
+									+ " 艺术家=" + meta.artist + " 专辑=" + meta.album);
+								if (syltFrame != null) {
+									log("INFO", "已写入 SYLT 歌词帧（" + syltFrame.length + " 字节）");
+								}
+								if (lrcText != null) {
+									log("INFO", "已写入 USLT/LRC 歌词（" + lrcText.length() + " 字符）");
+								}
+								log(embedOk ? "INFO" : "WARN",
+									(embedOk ? "已嵌入映射表到 mp3" : "嵌入 mp3 失败")
+									+ "：" + new File(fileAbs).getName());
+								// 3) 最后用「嵌入之后」的最终字节算 md5，上传云端
+								uploadWordMapToCloud(fileAbs, mapText);
+							} else {
+								log("WARN", "映射表内容为空，跳过三处写入");
+							}
 						} else {
 							log("WARN", "保存路径不是 .mp3，跳过映射表：" + fileAbs);
 						}
@@ -4983,9 +5697,7 @@ public class MainActivity extends Activity {
 						runOnUiThread(new Runnable() {
 								@Override public void run() {
 									tvStatus.setText("已保存 ✓  " + baseName + ".mp3  （" + chunks.size() + " 段合并）");
-									Toast.makeText(MainActivity.this,
-										"已保存到 Download/EdgeTTS/" + baseName + ".mp3",
-										Toast.LENGTH_LONG).show();
+									showToastLong("已保存到 Download/EdgeTTS/" + baseName + ".mp3");
 									updateUiState(false);
 								}
 							});
@@ -4994,8 +5706,7 @@ public class MainActivity extends Activity {
 						runOnUiThread(new Runnable() {
 								@Override public void run() {
 									tvStatus.setText("保存失败：" + t.getMessage());
-									Toast.makeText(MainActivity.this, "保存失败：" + t.getMessage(),
-												   Toast.LENGTH_LONG).show();
+									showToastLong("保存失败：" + t.getMessage());
 									updateUiState(false);
 								}
 							});
@@ -5142,10 +5853,17 @@ public class MainActivity extends Activity {
                 if (action != null) action.run();
             } else {
                 log("WARN", "所有文件访问权限未授予" + (hint != null ? "（" + hint + "）" : ""));
-                Toast.makeText(this,
-                    hint == null ? "没有权限，操作已取消" : ("没有权限，" + hint + "已取消"),
-                    Toast.LENGTH_LONG).show();
+                showToastLong(hint == null ? "没有权限，操作已取消" : ("没有权限，" + hint + "已取消"));
             }
+            return;
+        }
+
+        if (requestCode == REQUEST_PICK_COVER) {
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+                tvStatus.setText("已取消选择封面");
+                return;
+            }
+            onCoverPicked(data.getData());
             return;
         }
 
@@ -5159,11 +5877,44 @@ public class MainActivity extends Activity {
 							});
 						try {
 							InputStream is = getContentResolver().openInputStream(uri);
+							if (is == null) throw new java.io.IOException("打不开这个文件");
 							StringBuilder sb = new StringBuilder();
 							BufferedReader br = new BufferedReader(new InputStreamReader(is, "UTF-8"));
 							String line;
-							while ((line = br.readLine()) != null) sb.append(line).append('\n');
+							boolean tooLong = false;
+							int lineCount = 0;
+							while ((line = br.readLine()) != null) {
+								sb.append(line).append('\n');
+								lineCount++;
+								// 边读边检查长度：不能等读完再判断，
+								// 超大文件会在读的过程中就把内存吃光
+								if (sb.length() > TextLimits.MAX_IMPORT_CHARS) {
+									tooLong = true;
+									break;
+								}
+								// 每读一批让 UI 喘口气，避免长时间占着 IO
+								if (lineCount % 2000 == 0) {
+									final int curLen = sb.length();
+									runOnUiThread(new Runnable() {
+										@Override public void run() {
+											tvStatus.setText("导入中… " + TextLimits.fmt(curLen) + " 字");
+										}
+									});
+								}
+							}
 							br.close(); is.close();
+
+							if (tooLong) {
+								final String msg = TextLimits.overLimitMessage(sb.length());
+								log("WARN", "导入的文本超过上限：" + sb.length() + " 字");
+								runOnUiThread(new Runnable() {
+									@Override public void run() {
+										tvStatus.setText("文本太长，已取消导入");
+										showToastLong(msg);
+									}
+								});
+								return;
+							}
 							// 取导入的文件名，去掉 .txt 后缀
 							String rawName = null;
 							try (android.database.Cursor c = getContentResolver().query(uri, new String[]{android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
@@ -5184,7 +5935,15 @@ public class MainActivity extends Activity {
 										restoringSession = true;
 										etInput.setText(text);
 										restoringSession = false;
-										tvStatus.setText("已导入  " + text.length() + " 字" + (importedName != null ? "  源文件：" + importedName + ".txt" : ""));
+										// 封面处理：
+										//   锁定时（封面来自已加载的 mp3）只有换了一份全新文档才解锁；
+										//   没锁定时封面是用户自己的，保持不动
+										onNewDocumentImported(importedName, text);
+										// 顺带告诉用户这段文本听起来有多长，心里有数
+										final int estMin = TextLimits.estimateAudioMinutes(text.length());
+										tvStatus.setText("已导入  " + TextLimits.fmt(text.length()) + " 字"
+											+ "（约 " + TextLimits.fmtMinutes(estMin) + " 音频）"
+											+ (importedName != null ? "  源文件：" + importedName + ".txt" : ""));
 									}
 								});
 						} catch (final Throwable t) {
@@ -5192,7 +5951,7 @@ public class MainActivity extends Activity {
 							runOnUiThread(new Runnable() {
 									@Override public void run() {
 										tvStatus.setText("导入失败：" + t.getMessage());
-										Toast.makeText(MainActivity.this, "导入失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
+										showToastLong("导入失败：" + t.getMessage());
 									}
 								});
 						}
@@ -5227,7 +5986,7 @@ public class MainActivity extends Activity {
 				@Override public void onClick(DialogInterface dialog, int which) {
 					ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
 					cm.setPrimaryClip(ClipData.newPlainText("EdgeTTS日志", text));
-					Toast.makeText(MainActivity.this, "已复制到剪贴板", Toast.LENGTH_SHORT).show();
+					showToast("已复制到剪贴板");
 				}
 			})
 			.setNegativeButton("关闭", null)

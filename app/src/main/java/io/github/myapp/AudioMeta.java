@@ -1,0 +1,126 @@
+package io.github.myapp;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+/**
+ * 音频元信息（歌名 / 艺术家 / 专辑等）—— 会写进 mp3 的 ID3 文本帧。
+ *
+ * 为什么需要：
+ *   导出的音频在系统播放器、华为音乐、AIMP 里都显示成一串文件名，
+ *   艺术家 / 专辑是空的，看着不像正经音乐。把这些信息写进标准文本帧，
+ *   各播放器就能正常显示了。
+ *
+ * 对应关系（全部是 ID3v2.3 标准帧，播放器都认）：
+ *   TIT2 → 标题
+ *   TPE1 → 艺术家
+ *   TALB → 专辑
+ *   TPE2 → 专辑艺术家
+ *   TCON → 流派
+ *   TYER → 年份
+ *
+ * 存放位置：SharedPreferences。改一个字就存一次，导出时自动带上，
+ * 不需要用户额外点保存。
+ *
+ * 编码说明：
+ *   文本帧用 UTF-16 带 BOM（编码标识 1）。这是 ID3v2.3 规范里
+ *   唯一能正确表示中文的写法，兼容性最好；用 UTF-8（标识 3）
+ *   虽然多数播放器也认，但那是 v2.4 才正式定义的。
+ */
+public final class AudioMeta {
+
+    private AudioMeta() {}
+
+    private static final String PREFS = "audio_meta";
+
+    private static final String K_TITLE = "title";
+    private static final String K_ARTIST = "artist";
+    private static final String K_ALBUM = "album";
+    private static final String K_ALBUM_ARTIST = "album_artist";
+    private static final String K_GENRE = "genre";
+    private static final String K_YEAR = "year";
+
+    /** 专辑默认值：跟导出目录同名，看起来整齐。 */
+    public static final String DEFAULT_ALBUM = "EdgeTTS";
+
+    /** 字段值；空字符串表示不写该帧。 */
+    public String title = "";
+    public String artist = "";
+    public String album = DEFAULT_ALBUM;
+    public String albumArtist = "";
+    public String genre = "";
+    public String year = "";
+
+    // ======================= 读取 / 保存 =======================
+
+    /** 从本地配置读出当前元信息（带默认值）。 */
+    public static AudioMeta load(Context ctx) {
+        AudioMeta m = new AudioMeta();
+        if (ctx == null) return m;
+        try {
+            SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            m.title = sp.getString(K_TITLE, "");
+            m.artist = sp.getString(K_ARTIST, "");
+            m.album = sp.getString(K_ALBUM, DEFAULT_ALBUM);
+            m.albumArtist = sp.getString(K_ALBUM_ARTIST, "");
+            m.genre = sp.getString(K_GENRE, "");
+            m.year = sp.getString(K_YEAR, "");
+        } catch (Throwable ignored) {}
+        return m;
+    }
+
+    /** 立刻写盘（用 apply，不阻塞界面）。 */
+    public void save(Context ctx) {
+        if (ctx == null) return;
+        try {
+            SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            sp.edit()
+                .putString(K_TITLE, nz(title))
+                .putString(K_ARTIST, nz(artist))
+                .putString(K_ALBUM, nz(album))
+                .putString(K_ALBUM_ARTIST, nz(albumArtist))
+                .putString(K_GENRE, nz(genre))
+                .putString(K_YEAR, nz(year))
+                .apply();
+        } catch (Throwable ignored) {}
+    }
+
+    private static String nz(String s) {
+        return s == null ? "" : s;
+    }
+
+    // ======================= 给 mp3 写入用 =======================
+
+    /**
+     * 这一组信息里有没有实际要写的字段。
+     * 全空时就不往 mp3 里塞任何文本帧，避免无意义地撑大文件。
+     */
+    public boolean hasAny() {
+        return !isBlank(title) || !isBlank(artist) || !isBlank(album)
+            || !isBlank(albumArtist) || !isBlank(genre) || !isBlank(year);
+    }
+
+    private static boolean isBlank(String s) {
+        return s == null || s.trim().isEmpty();
+    }
+
+    /**
+     * 把字段收集成「帧 ID + 文本」的列表，交给 Mp3Tag 写。
+     * 顺序固定，方便排查；空字段直接跳过。
+     */
+    public java.util.List<String[]> toFrames() {
+        java.util.List<String[]> out = new java.util.ArrayList<String[]>();
+        add(out, "TIT2", title);
+        add(out, "TPE1", artist);
+        add(out, "TALB", album);
+        add(out, "TPE2", albumArtist);
+        add(out, "TCON", genre);
+        add(out, "TYER", year);
+        return out;
+    }
+
+    private static void add(java.util.List<String[]> out, String id, String value) {
+        if (isBlank(value)) return;
+        out.add(new String[]{id, value.trim()});
+    }
+}

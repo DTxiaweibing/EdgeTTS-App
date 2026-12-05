@@ -55,4 +55,6 @@ android {
 dependencies {
     // 本地 jar：tts-edge-java + 传递依赖（手动下载，避免 AIDE 漏拉传递依赖）
     implementation fileTree(dir: 'libs', include: ['*.jar'])
+	implementation "androidx.media3:media3-exoplayer:1.11.1"
+    implementation "androidx.media3:media3-ui:1.11.1"
 }

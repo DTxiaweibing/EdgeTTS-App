@@ -51,6 +51,18 @@
             android:layout_height="wrap_content"
             android:orientation="horizontal"
             android:gravity="center_vertical">
+            <!-- 三横按钮：点开「歌曲信息」编辑面板（改动即时保存） -->
+            <TextView
+                android:id="@+id/btnAudioMeta"
+                android:layout_width="26dp"
+                android:layout_height="26dp"
+                android:layout_marginEnd="6dp"
+                android:background="@drawable/bg_cover_hint"
+                android:gravity="center"
+                android:text="☰"
+                android:textSize="13sp"
+                android:textColor="@color/textMain"
+                android:contentDescription="歌曲信息" />
             <TextView
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
@@ -82,7 +94,9 @@
             android:textColor="@color/textMain"
             android:textColorHint="#9AA5A0"
             android:padding="8dp"
-            android:overScrollMode="never" />
+            android:overScrollMode="never"
+            android:saveEnabled="false"
+            android:freezesText="false" />
     </LinearLayout>
 
     <!-- ===== 音色 + 语速 + 试听（直接，不滚） ===== -->
@@ -102,13 +116,51 @@
             android:textSize="12sp"
             android:textColor="@color/textSub" />
 
-        <Spinner
-            android:id="@+id/spinnerVoice"
+        <!-- 音色下拉框 + 右侧「插入封面」按钮 -->
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="3dp"
-            android:background="@drawable/bg_spinner"
-            android:padding="2dp" />
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <Spinner
+                android:id="@+id/spinnerVoice"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:background="@drawable/bg_spinner"
+                android:padding="2dp" />
+
+            <!-- 圆形封面转盘：
+                 无封面时 → 圆形实底 + 「插入封面」四字两行
+                 有封面时 → 圆形透明底 + 封面图，播放中匀速旋转 -->
+            <FrameLayout
+                android:id="@+id/coverBox"
+                android:layout_width="56dp"
+                android:layout_height="56dp"
+                android:layout_marginStart="8dp"
+                android:background="@drawable/bg_cover_hint"
+                android:clickable="true"
+                android:focusable="true">
+
+                <io.github.myapp.CircleImageView
+                    android:id="@+id/ivCover"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/tvCoverHint"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:gravity="center"
+                    android:text="插入\n封面"
+                    android:textSize="10sp"
+                    android:textColor="@color/btnNormalText"
+                    android:lineSpacingExtra="0dp" />
+            </FrameLayout>
+        </LinearLayout>
 
         <TextView
             android:id="@+id/tvVoiceInfo"

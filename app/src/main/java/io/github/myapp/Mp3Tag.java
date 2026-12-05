@@ -1,0 +1,510 @@
+package io.github.myapp;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.ByteArrayInputStream;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
+
+/**
+ * MP3 ID3v2.3 标签读写 —— 把映射表和封面直接塞进 mp3 文件里。
+ *
+ * 为什么要这么做：
+ *   以前映射表存成同名 .ttsmap 伴生文件，问题很多——
+ *   文件一改名/移动/复制就找不到；发给别人只发 mp3 就丢了原文；
+ *   删除时容易留下孤儿文件。嵌进 mp3 之后单文件自包含，跟着文件走。
+ *
+ * 用到的三个帧：
+ *   PRIV  ── 私有帧，owner="EdgeTTS"，内容是 GZIP(映射表纯文本)。
+ *            普通播放器不会显示它的内容（不是文本帧），专业工具只能看到
+ *            一段二进制，读不出原文。
+ *   APIC  ── 图片帧，type=3 表示正面封面，用户自选的图会被嵌进去。
+ *   SYLT  ── 标准同步歌词帧（ID3v2.3 规范帧）。华为音乐等系统播放器
+ *            能直接识别它来显示歌词，这就是它的价值：不依赖我们的 App。
+ *
+ * 文件结构：
+ *   [ID3 头 10 字节][PRIV 帧][APIC 帧][原始音频帧 0xFF 0xFB ...]
+ *   音频数据一个字节都不动，MediaPlayer 自动跳过标签，播放不受影响。
+ *
+ * 重要约定：
+ *   - 写入前会先剥离已有的 ID3v2 标签，避免叠加成「双层 ID3」。
+ *   - 写入用「临时文件 + 原子改名」，中途失败不会把原文件写坏。
+ *   - 本类不做任何 UI 操作，纯文件处理，可在子线程调用。
+ */
+public final class Mp3Tag {
+
+    private Mp3Tag() {}
+
+    // ======================= 常量 =======================
+
+    /** PRIV 帧的 owner 标识。 */
+    private static final String PRIV_OWNER = "EdgeTTS";
+    /** ID3v2 头长度（不含标签体）。 */
+    private static final int ID3_HEADER_SIZE = 10;
+    /** ID3v2.3 标签体最大 256MB（synchsafe 4 字节 28 位）。 */
+    private static final int ID3_MAX_TAG_SIZE = (1 << 28) - 1;
+
+    // ======================= 解析结果 =======================
+
+    /** 从 mp3 里读出来的标签内容。 */
+    public static class Tags {
+        /** 映射表纯文本（.ttsmap 格式），没有则为 null。 */
+        public String mapData;
+        /** 封面图片字节（JPEG/PNG），没有则为 null。 */
+        public byte[] cover;
+        /** 封面 MIME，如 image/jpeg。 */
+        public String coverMime;
+        /** ID3 标签占用的总字节数（含头），0 表示没有标签。 */
+        public int tagLength;
+    }
+
+    // ======================= 读取 =======================
+
+    /**
+     * 读取 mp3 里嵌的映射表和封面。
+     * 读不到（没标签 / 格式不对 / 文件损坏）时返回的对象里字段为 null，不抛异常。
+     */
+    public static Tags read(File mp3) {
+        Tags out = new Tags();
+        if (mp3 == null || !mp3.exists() || mp3.length() < ID3_HEADER_SIZE) return out;
+
+        InputStream in = null;
+        try {
+            in = new FileInputStream(mp3);
+            byte[] header = new byte[ID3_HEADER_SIZE];
+            if (readFully(in, header) < ID3_HEADER_SIZE) return out;
+            if (header[0] != 'I' || header[1] != 'D' || header[2] != '3') return out;
+
+            int version = header[3] & 0xFF;
+            int flags = header[5] & 0xFF;
+            int tagSize = synchsafeToInt(header, 6);
+            if (tagSize <= 0 || tagSize > ID3_MAX_TAG_SIZE) return out;
+            out.tagLength = ID3_HEADER_SIZE + tagSize;
+
+            // 扩展头（v2.3 的 0x40 标志）先跳过
+            if (version == 3 && (flags & 0x40) != 0) {
+                byte[] ext = new byte[4];
+                if (readFully(in, ext) < 4) return out;
+                int extSize = readInt(ext, 0);
+                if (extSize > 0) skipFully(in, extSize - 4);
+            }
+
+            // 逐帧读，只关心 PRIV 和 APIC
+            long consumed = 0;
+            byte[] fh = new byte[ID3_HEADER_SIZE];
+            while (consumed + ID3_HEADER_SIZE <= tagSize) {
+                int n = readFully(in, fh);
+                if (n < ID3_HEADER_SIZE) break;
+                consumed += ID3_HEADER_SIZE;
+
+                // 帧 id 遇 0 表示进入填充区
+                if (fh[0] == 0) break;
+
+                String fid = new String(fh, 0, 4, "ISO-8859-1");
+                // v2.3 的帧长度是普通整数；v2.4 改成了 synchsafe。
+                // 不区分版本的话，任何被 v2.4 工具（AIMP、TagScanner 等）
+                // 重写过的标签都会被算错大小，导致读不到我们的 PRIV 帧。
+                int fsize = (version >= 4) ? synchsafeToInt(fh, 4) : readInt(fh, 4);
+                if (fsize <= 0 || fsize > tagSize) break;
+                if (consumed + fsize > tagSize) break;
+
+                byte[] body = new byte[fsize];
+                if (readFully(in, body) < fsize) break;
+                consumed += fsize;
+
+                if ("PRIV".equals(fid)) {
+                    parsePriv(body, out);
+                } else if ("APIC".equals(fid)) {
+                    parseApic(body, out);
+                }
+            }
+        } catch (Throwable t) {
+            // 读标签失败不影响播放，静默忽略
+        } finally {
+            if (in != null) try { in.close(); } catch (Throwable ignored) {}
+        }
+        return out;
+    }
+
+    /** 解析 PRIV 帧：owner\0 + GZIP(映射表文本)。 */
+    private static void parsePriv(byte[] body, Tags out) {
+        try {
+            int zero = -1;
+            for (int i = 0; i < body.length; i++) {
+                if (body[i] == 0) { zero = i; break; }
+            }
+            if (zero <= 0) return;
+            String owner = new String(body, 0, zero, "ISO-8859-1");
+            if (!PRIV_OWNER.equals(owner)) return;
+
+            byte[] payload = new byte[body.length - zero - 1];
+            System.arraycopy(body, zero + 1, payload, 0, payload.length);
+            if (payload.length == 0) return;
+
+            out.mapData = gunzipToString(payload);
+        } catch (Throwable ignored) {}
+    }
+
+    /** 解析 APIC 帧：编码(1) + MIME\0 + 图片类型(1) + 描述\0 + 图片数据。 */
+    private static void parseApic(byte[] body, Tags out) {
+        try {
+            if (body.length < 4) return;
+            int p = 0;
+            int encoding = body[p++] & 0xFF;
+
+            // MIME（latin-1，以 0 结尾）
+            int mimeStart = p;
+            while (p < body.length && body[p] != 0) p++;
+            String mime = new String(body, mimeStart, p - mimeStart, "ISO-8859-1");
+            p++;   // 跳过结尾 0
+
+            if (p >= body.length) return;
+            int picType = body[p++] & 0xFF;
+
+            // 描述（按 encoding 决定 0 是 1 字节还是 2 字节）
+            if (encoding == 1 || encoding == 2) {
+                // UTF-16：描述以 0x00 0x00 结尾
+                while (p + 1 < body.length && !(body[p] == 0 && body[p + 1] == 0)) p += 2;
+                p += 2;
+            } else {
+                while (p < body.length && body[p] != 0) p++;
+                p++;
+            }
+
+            if (p >= body.length) return;
+            byte[] img = new byte[body.length - p];
+            System.arraycopy(body, p, img, 0, img.length);
+            if (img.length == 0) return;
+
+            out.cover = img;
+            out.coverMime = (mime == null || mime.isEmpty()) ? "image/jpeg" : mime;
+            // picType 只做记录用途，这里不额外暴露
+        } catch (Throwable ignored) {}
+    }
+
+    // ======================= 写入 =======================
+
+    /**
+     * 把映射表和封面嵌入 mp3。
+     *
+     * 会先剥离文件里已有的 ID3v2 标签再写新的，所以重复调用是安全的。
+     * 写入过程：读原文件 → 新文件 = 新标签 + 原音频 → 原子替换。
+     *
+     * @param mp3      目标 mp3（会被原地替换）
+     * @param mapData  映射表纯文本，null 或空表示不写映射表
+     * @param cover    封面图片字节，null 或空表示不写封面
+     * @param coverMime 封面 MIME，null 时按 JPEG 处理
+     * @return 是否成功
+     */
+    public static boolean write(File mp3, String mapData, byte[] cover, String coverMime) {
+        return write(mp3, mapData, cover, coverMime, null, null, null);
+    }
+
+    /**
+     * 同上，额外写入一帧 SYLT 同步歌词（可为 null）。
+     *
+     * @param syltFrame 由 {@link SyltLyrics#buildFrame(String, List, int)} 生成的
+     *                  完整帧（含 10 字节帧头）；null 表示不写歌词
+     */
+    public static boolean write(File mp3, String mapData, byte[] cover, String coverMime,
+                                byte[] syltFrame) {
+        return write(mp3, mapData, cover, coverMime, syltFrame, null, null);
+    }
+
+    /**
+     * 同上，再加一帧 USLT（不带时间戳的歌词帧，内容放 LRC 文本）。
+     *
+     * 为什么需要 USLT：AIMP 官方开发者确认「AIMP 读的是 USLT，且要求
+     * 里面是 LRC 兼容格式」，SYLT 目前几乎没有播放器支持。只写 SYLT
+     * 就会出现「能看到整段文字但不滚动」的情况。
+     *
+     * @param usltText 写进 USLT 的歌词文本（通常是 LRC），null 表示不写
+     */
+    public static boolean write(File mp3, String mapData, byte[] cover, String coverMime,
+                                byte[] syltFrame, String usltText) {
+        return write(mp3, mapData, cover, coverMime, syltFrame, usltText, null);
+    }
+
+    /**
+     * 同上，再写一组文本帧（歌名 / 艺术家 / 专辑等）。
+     *
+     * @param metaFrames 每项 = {帧ID, 文本}，例如 {"TIT2", "三体"}；
+     *                   null 或空表示不写
+     */
+    public static boolean write(File mp3, String mapData, byte[] cover, String coverMime,
+                                byte[] syltFrame, String usltText, List<String[]> metaFrames) {
+        if (mp3 == null || !mp3.exists() || mp3.length() == 0) return false;
+        if (isEmpty(mapData) && (cover == null || cover.length == 0)
+            && (syltFrame == null || syltFrame.length == 0) && isEmpty(usltText)
+            && (metaFrames == null || metaFrames.isEmpty())) return false;
+
+        File tmp = new File(mp3.getParentFile(), mp3.getName() + ".tagtmp");
+        FileInputStream in = null;
+        FileOutputStream out = null;
+        try {
+            // 1. 组装新标签
+            byte[] tag = buildTag(mapData, cover, coverMime, syltFrame, usltText, metaFrames);
+            if (tag == null || tag.length == 0) return false;
+
+            // 2. 计算原文件里音频数据的起始位置（跳过已有 ID3）
+            int audioStart = probeId3Length(mp3);
+
+            // 3. 写临时文件：新标签 + 原音频
+            in = new FileInputStream(mp3);
+            out = new FileOutputStream(tmp);
+            out.write(tag);
+
+            long skipped = in.skip(audioStart);
+            if (skipped != audioStart) {
+                // skip 不可靠时退回逐字节丢弃
+                long left = audioStart;
+                byte[] junk = new byte[8192];
+                while (left > 0) {
+                    int n = in.read(junk, 0, (int) Math.min(junk.length, left));
+                    if (n <= 0) break;
+                    left -= n;
+                }
+            }
+
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            out.flush();
+            out.close();
+            out = null;
+            in.close();
+            in = null;
+
+            // 4. 原子替换
+            if (!tmp.renameTo(mp3)) {
+                // 某些文件系统 renameTo 会失败，退回拷贝覆盖
+                copyOver(tmp, mp3);
+                if (!tmp.delete()) tmp.deleteOnExit();
+            }
+            return true;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            if (in != null) try { in.close(); } catch (Throwable ignored) {}
+            if (out != null) try { out.close(); } catch (Throwable ignored) {}
+            try { if (tmp.exists()) tmp.delete(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** 组装完整的 ID3v2.3 标签（含 10 字节头）。 */
+    private static byte[] buildTag(String mapData, byte[] cover, String coverMime,
+                                   byte[] syltFrame, String usltText,
+                                   List<String[]> metaFrames) throws IOException {
+        ByteArrayOutputStream frames = new ByteArrayOutputStream();
+
+        // --- 文本帧：歌名 / 艺术家 / 专辑等 ---
+        // 用 UTF-16 带 BOM（编码标识 1）：ID3v2.3 规范里中文唯一稳妥的写法
+        if (metaFrames != null) {
+            for (String[] mf : metaFrames) {
+                if (mf == null || mf.length < 2) continue;
+                String id = mf[0];
+                String val = mf[1];
+                if (id == null || id.length() != 4 || val == null || val.isEmpty()) continue;
+                ByteArrayOutputStream body = new ByteArrayOutputStream();
+                body.write(1);                                    // 编码：UTF-16 带 BOM
+                body.write(0xFF);
+                body.write(0xFE);                                 // 小端 BOM
+                body.write(val.getBytes("UTF-16LE"));
+                byte[] b = body.toByteArray();
+                frames.write(frameHeader(id, b.length));
+                frames.write(b);
+            }
+        }
+
+        // --- PRIV 帧：映射表 ---
+        if (!isEmpty(mapData)) {
+            byte[] gz = gzip(mapData.getBytes("UTF-8"));
+            byte[] owner = PRIV_OWNER.getBytes("ISO-8859-1");
+            ByteArrayOutputStream body = new ByteArrayOutputStream();
+            body.write(owner);
+            body.write(0);
+            body.write(gz);
+            byte[] b = body.toByteArray();
+            frames.write(frameHeader("PRIV", b.length));
+            frames.write(b);
+        }
+
+        // --- SYLT 帧：标准同步歌词（外部播放器可直接识别）---
+        if (syltFrame != null && syltFrame.length > 10) {
+            frames.write(syltFrame);
+        }
+
+        // --- USLT 帧：LRC 歌词（AIMP 等播放器真正读的就是这个）---
+        if (!isEmpty(usltText)) {
+            ByteArrayOutputStream body = new ByteArrayOutputStream();
+            body.write(3);                                   // 编码：UTF-8
+            body.write("chi".getBytes("ISO-8859-1"));        // 语言
+            body.write(0);                                   // 内容描述：空
+            body.write(usltText.getBytes("UTF-8"));          // 歌词正文（LRC）
+            byte[] b = body.toByteArray();
+            frames.write(frameHeader("USLT", b.length));
+            frames.write(b);
+        }
+
+        // --- APIC 帧：封面 ---
+        if (cover != null && cover.length > 0) {
+            String mime = (coverMime == null || coverMime.isEmpty()) ? "image/jpeg" : coverMime;
+            ByteArrayOutputStream body = new ByteArrayOutputStream();
+            body.write(0);                                   // 编码：ISO-8859-1
+            body.write(mime.getBytes("ISO-8859-1"));         // MIME
+            body.write(0);
+            body.write(3);                                   // 图片类型：正面封面
+            body.write("Cover".getBytes("ISO-8859-1"));      // 描述
+            body.write(0);
+            body.write(cover);                               // 图片数据
+            byte[] b = body.toByteArray();
+            frames.write(frameHeader("APIC", b.length));
+            frames.write(b);
+        }
+
+        byte[] frameBytes = frames.toByteArray();
+        if (frameBytes.length == 0) return null;
+        if (frameBytes.length > ID3_MAX_TAG_SIZE) {
+            throw new IOException("标签过大：" + frameBytes.length + " 字节");
+        }
+
+        ByteArrayOutputStream tag = new ByteArrayOutputStream();
+        tag.write('I'); tag.write('D'); tag.write('3');
+        tag.write(3);                    // 版本 2.3
+        tag.write(0);                    // 修订号
+        tag.write(0);                    // 标志位：不用扩展头/不实验
+        tag.write(intToSynchsafe(frameBytes.length));
+        tag.write(frameBytes);
+        return tag.toByteArray();
+    }
+
+    /** 构造 10 字节帧头：id(4) + 大小(4) + 标志(2)。 */
+    private static byte[] frameHeader(String id, int size) throws IOException {
+        byte[] h = new byte[10];
+        byte[] idb = id.getBytes("ISO-8859-1");
+        System.arraycopy(idb, 0, h, 0, 4);
+        h[4] = (byte) ((size >>> 24) & 0xFF);
+        h[5] = (byte) ((size >>> 16) & 0xFF);
+        h[6] = (byte) ((size >>> 8) & 0xFF);
+        h[7] = (byte) (size & 0xFF);
+        h[8] = 0;
+        h[9] = 0;
+        return h;
+    }
+
+    // ======================= 工具 =======================
+
+    /** 探测文件开头 ID3v2 标签总长度；没有标签返回 0。 */
+    public static int probeId3Length(File mp3) {
+        if (mp3 == null || !mp3.exists() || mp3.length() < ID3_HEADER_SIZE) return 0;
+        InputStream in = null;
+        try {
+            in = new FileInputStream(mp3);
+            byte[] h = new byte[ID3_HEADER_SIZE];
+            if (readFully(in, h) < ID3_HEADER_SIZE) return 0;
+            if (h[0] != 'I' || h[1] != 'D' || h[2] != '3') return 0;
+            int size = synchsafeToInt(h, 6);
+            if (size <= 0) return 0;
+            // 末尾可能还有 ID3v1（128 字节），与开头无关，不用管
+            return ID3_HEADER_SIZE + size;
+        } catch (Throwable t) {
+            return 0;
+        } finally {
+            if (in != null) try { in.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** synchsafe 整数 → int（每字节只用低 7 位）。 */
+    private static int synchsafeToInt(byte[] b, int off) {
+        return ((b[off] & 0x7F) << 21)
+             | ((b[off + 1] & 0x7F) << 14)
+             | ((b[off + 2] & 0x7F) << 7)
+             | (b[off + 3] & 0x7F);
+    }
+
+    /** int → synchsafe 4 字节。 */
+    private static byte[] intToSynchsafe(int v) {
+        return new byte[]{
+            (byte) ((v >>> 21) & 0x7F),
+            (byte) ((v >>> 14) & 0x7F),
+            (byte) ((v >>> 7) & 0x7F),
+            (byte) (v & 0x7F)
+        };
+    }
+
+    /** 大端 int。 */
+    private static int readInt(byte[] b, int off) {
+        return ((b[off] & 0xFF) << 24)
+             | ((b[off + 1] & 0xFF) << 16)
+             | ((b[off + 2] & 0xFF) << 8)
+             | (b[off + 3] & 0xFF);
+    }
+
+    private static int readFully(InputStream in, byte[] buf) throws IOException {
+        int total = 0;
+        while (total < buf.length) {
+            int n = in.read(buf, total, buf.length - total);
+            if (n <= 0) break;
+            total += n;
+        }
+        return total;
+    }
+
+    private static void skipFully(InputStream in, long n) {
+        try {
+            long left = n;
+            byte[] junk = new byte[8192];
+            while (left > 0) {
+                int got = in.read(junk, 0, (int) Math.min(junk.length, left));
+                if (got <= 0) break;
+                left -= got;
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void copyOver(File src, File dst) throws IOException {
+        FileInputStream in = new FileInputStream(src);
+        FileOutputStream out = new FileOutputStream(dst);
+        try {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            out.flush();
+        } finally {
+            try { in.close(); } catch (Throwable ignored) {}
+            try { out.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static byte[] gzip(byte[] raw) throws IOException {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        GZIPOutputStream gz = new GZIPOutputStream(bos);
+        gz.write(raw);
+        gz.finish();
+        gz.close();
+        return bos.toByteArray();
+    }
+
+    private static String gunzipToString(byte[] gz) throws IOException {
+        GZIPInputStream in = new GZIPInputStream(new ByteArrayInputStream(gz));
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        try {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+        } finally {
+            try { in.close(); } catch (Throwable ignored) {}
+        }
+        return new String(bos.toByteArray(), "UTF-8");
+    }
+
+    private static boolean isEmpty(String s) {
+        return s == null || s.trim().isEmpty();
+    }
+}

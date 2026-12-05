@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 歌曲信息编辑面板：改一个字就自动保存，没有确认按钮 -->
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:maxHeight="420dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:paddingHorizontal="18dp"
+        android:paddingTop="6dp"
+        android:paddingBottom="4dp">
+
+        <TextView
+            android:id="@+id/tvMetaHint"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="填写后立即保存，导出 mp3 时自动写入"
+            android:textSize="11sp"
+            android:textColor="@color/textSub"
+            android:paddingBottom="8dp" />
+
+        <TextView style="@style/MetaLabel" android:text="标题" />
+        <EditText
+            android:id="@+id/etMetaTitle"
+            style="@style/MetaInput"
+            android:hint="留空则用文件名"
+            android:inputType="text" />
+
+        <TextView style="@style/MetaLabel" android:text="艺术家" />
+        <EditText
+            android:id="@+id/etMetaArtist"
+            style="@style/MetaInput"
+            android:hint="例如：张三"
+            android:inputType="text" />
+
+        <TextView style="@style/MetaLabel" android:text="专辑" />
+        <EditText
+            android:id="@+id/etMetaAlbum"
+            style="@style/MetaInput"
+            android:hint="EdgeTTS"
+            android:inputType="text" />
+
+        <TextView style="@style/MetaLabel" android:text="专辑艺术家" />
+        <EditText
+            android:id="@+id/etMetaAlbumArtist"
+            style="@style/MetaInput"
+            android:hint="通常同艺术家"
+            android:inputType="text" />
+
+        <TextView style="@style/MetaLabel" android:text="流派" />
+        <EditText
+            android:id="@+id/etMetaGenre"
+            style="@style/MetaInput"
+            android:hint="例如：有声书"
+            android:inputType="text" />
+
+        <TextView style="@style/MetaLabel" android:text="年份" />
+        <EditText
+            android:id="@+id/etMetaYear"
+            style="@style/MetaInput"
+            android:hint="例如：2026"
+            android:inputType="number"
+            android:maxLength="4" />
+
+    </LinearLayout>
+</ScrollView>

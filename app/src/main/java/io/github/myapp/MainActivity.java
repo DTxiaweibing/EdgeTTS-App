@@ -207,6 +207,19 @@ public class MainActivity extends Activity {
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     /** true = 试听模式：只更新进度条，不碰 chunks / 不动光标。 */
     private volatile boolean previewMode = false;
+    /** 开局前 12 个 tick 的封面日志（看封面是否抢跑/被拽回）。 */
+    private int coverTickLog = 0;
+    /**
+     * 封面旋转时钟是否已就绪。
+     *
+     * mp.start() 之后前一两百毫秒，getCurrentPosition() 仍返回 0（解码缓冲还没真正出声），
+     * 而封面动画按真实时间已经开转 → 这时用 pos=0 校正会把封面硬拽回 0°，
+     * 就是「开局往回抖一下」。所以等第一个 pos>0（音频时钟真正走起来）再对齐开转，
+     * 封面和音频从同一时刻起步，就不会抢跑、也不会被拽回。
+     */
+    private volatile boolean coverClockReady = false;
+    /** 本段音频 start 的墙钟时间，用于「音频时钟迟迟不走」时兜底开转。 */
+    private long coverClockStartMs = 0;
     private final Runnable cursorUpdateRunnable = new Runnable() {
         @Override public void run() {
             if (mediaPlayer == null) return;
@@ -225,6 +238,41 @@ public class MainActivity extends Activity {
                 updateProgressForCurrent();
                 uiHandler.postDelayed(this, 120);
                 return;
+            }
+
+            // 封面旋转：只在「音频真正出声」这个信号到达时从 0° 起转，
+            // 播放中不再周期性校正（每 tick 拽一次就是细粒度抖动）。
+            // 退后台造成的动画/音频错位，由 onResume 回前台时一次性对齐。
+            // 自然播完由播完回调 resetRotation() 回正到 0°。
+            if (coverPanel != null && !previewMode) {
+                try {
+                    if (!coverClockReady) {
+                        // 等音频真正出声（pos>0）这个信号：在此之前封面一动不动，
+                        // 信号到了就从正位（0°）干净起转——不拽角度、不抢跑，就没有回抖。
+                        boolean clockWent = (pos > 0);
+                        boolean timeout = (android.os.SystemClock.uptimeMillis() - coverClockStartMs) > 1500;
+                        if (clockWent || timeout) {
+                            coverClockReady = true;
+                            // 起转比音频晚了 pos 毫秒：把剩余时长均分到圈数上，
+                            // 放完那一刻正好落在 0°，不用结尾再回正跳一下。
+                            long total = dur;
+                            if ((mergedAudioFile == null || !mergedAudioFile.exists())
+                                    && mergedTotalDurationMs > 0) {
+                                total = mergedTotalDurationMs;
+                            }
+                            coverPanel.setSpinForRemaining(total, coverAbsPos(pos));
+                            coverPanel.resetRotation();
+                            coverPanel.updateRotation(true);
+                            log("COVER", "封面时钟就绪 pos=" + pos + " 角=" + coverPanel.debugAngle());
+                        }
+                    }
+                    // 播放中不再做周期性位置校正（每 tick 拽一次就是细粒度抖动）
+                    if (coverTickLog < 12) {
+                        coverTickLog++;
+                        log("COVER", "tick#" + coverTickLog + " pos=" + pos
+                            + " abs=" + coverAbsPos(pos) + " 角=" + coverPanel.debugAngle());
+                    }
+                } catch (Throwable ignored) {}
             }
 
             // 合并播放模式：用 WordBoundary 精确定位 → 滚动 + 高亮
@@ -377,6 +425,7 @@ public class MainActivity extends Activity {
         setInputEditable(false);   // 播放期间禁止编辑文本框
         setVolumeEditable(false);  // 播放期间禁止拖动音量
         uiHandler.removeCallbacks(cursorUpdateRunnable);
+        coverTickLog = 0;          // 每次开播重新计数，用于记录开局前 12 个 tick
         uiHandler.post(cursorUpdateRunnable);
     }
 
@@ -621,7 +670,7 @@ public class MainActivity extends Activity {
     // ======================= 日志 =======================
     private final StringBuilder logBuffer = new StringBuilder();
     private final SimpleDateFormat logTimeFmt =
-	new SimpleDateFormat("HH:mm:ss", Locale.getDefault());
+	new SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault());
 
     // ======================= 会话保存 / 恢复 =======================
 
@@ -3380,10 +3429,17 @@ public class MainActivity extends Activity {
         // 多线程（合成线程 / 云端线程 / 扫描线程）都会调这里，StringBuilder 必须加锁，
         // 否则并发 append 会让内容交错甚至越界崩溃。
         String time;
+        // [EDGE] 会打整段 WebSocket JSON，一条就上千字符，几十条就把 64KB 的
+        // 日志缓冲冲满，把真正有用的记录（混音、导出、报错）挤掉。
+        // 这里只保留每条的头部（Path:xxx 那行），足够定位阶段。
+        String buffered = msg;
+        if ("EDGE".equals(level) && buffered != null && buffered.length() > 160) {
+            buffered = buffered.substring(0, 160) + "…(共" + buffered.length() + "字符)";
+        }
         synchronized (logBuffer) {
             time = logTimeFmt.format(new Date());
             logBuffer.append("[").append(time).append("] [").append(level).append("] ")
-                .append(msg).append("\n");
+                .append(buffered).append("\n");
             // 大文件合成会产生海量日志，必须截断，否则越用越占内存
             if (logBuffer.length() > TextLimits.MAX_LOG_CHARS) {
                 int cut = logBuffer.length() - TextLimits.MAX_LOG_CHARS / 2;
@@ -3494,6 +3550,47 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        // 回前台立即校正封面角度：退后台时动画帧冻结、音频照常走，
+        // 等 120ms tick 太慢，这里直接用真实播放位置强制重算对齐。
+        // 若回前台时已播完，播完回调已把封面 resetRotation() 回正到 0°，
+        // 这里 playerState 非 PLAYING 就不动，两处互不冲突。
+        if (coverPanel != null && mediaPlayer != null && playerState == PlayerState.PLAYING) {
+            try {
+                final int p = mediaPlayer.getCurrentPosition();
+                // 播放中回前台，音频时钟肯定在走 → 封面可直接按真实位置对齐
+                if (p > 0) coverClockReady = true;
+                log("COVER", "回前台: pos=" + p + " abs=" + coverAbsPos(p)
+                    + " 封面角=" + coverPanel.debugAngle());
+                Runnable sync = new Runnable() {
+                    @Override public void run() {
+                        if (coverPanel != null) {
+                            coverPanel.syncToPosition(coverAbsPos(p));
+                            if (p > 0) coverPanel.updateRotation(true);
+                        }
+                    }
+                };
+                if (Looper.myLooper() == Looper.getMainLooper()) sync.run();
+                else uiHandler.post(sync);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    /**
+     * 封面角度对应的整首播放位置：
+     * 合并模式 pos 就是整首位置；逐段模式要加上已播累计时长。
+     * 进度条就是按 prevChunksDurationMs + pos 算的，保持一致。
+     */
+    private long coverAbsPos(int pos) {
+        if (mergedAudioFile != null && mergedAudioFile.exists()) return pos;
+        if (!chunks.isEmpty() && currentPlayIndex >= 0 && currentPlayIndex < chunks.size()) {
+            return (long) prevChunksDurationMs + pos;
+        }
+        return pos;
+    }
+
+    @Override
     protected void onDestroy() {
         saveSession();
         stopAll();
@@ -3553,12 +3650,19 @@ public class MainActivity extends Activity {
             if (btn == null) return;
             btn.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
-                    AudioMetaPanel.show(MainActivity.this, new Runnable() {
-                        @Override public void run() {
-                            // 面板每存一次都回调，这里只在状态栏给个轻提示，不弹 Toast 打扰
-                            if (tvStatus != null) tvStatus.setText("歌曲信息已保存");
-                        }
-                    });
+                    AudioMetaPanel.show(MainActivity.this,
+                        new Runnable() {
+                            @Override public void run() {
+                                // 面板每存一次都回调，只在状态栏给个轻提示，不弹 Toast 打扰
+                                if (tvStatus != null) tvStatus.setText("已保存");
+                            }
+                        },
+                        new AudioMetaPanel.VolumeListener() {
+                            @Override public void onVolumeChanged(int percent) {
+                                // 音量只影响下次导出时的混音比例，面板已写盘，这里无需额外动作
+                                log("INFO", "背景音乐音量设为 " + percent + "%");
+                            }
+                        });
                 }
             });
         } catch (Throwable t) {
@@ -4203,7 +4307,8 @@ public class MainActivity extends Activity {
         // 只停光标跟随，保留当前高亮，方便用户知道暂停在哪一句
         uiHandler.removeCallbacks(cursorUpdateRunnable);
         tvStatus.setText("已暂停 — 点「续播」继续");
-        log("INFO", "播放已暂停");
+        log("INFO", "播放已暂停" + (mp != null
+            ? " pos=" + mp.getCurrentPosition() : ""));
     }
 
     /** 续播：从暂停位置继续；播放器对象没了就从头重播。 */
@@ -4223,17 +4328,16 @@ public class MainActivity extends Activity {
         }
         try {
             mp.start();
-            setPlayerState(PlayerState.PLAYING);
-            // 暂停期间音频没动、封面也没动，但两者累计进度要对齐：
-            // 用当前播放位置重算角度，保证这一首放完封面还是回正的
+            // 续播：先按计划位置对齐一次角度（起转偏移已计入），
+            // 保证放完仍精确落在 0°；暂停期间封面和音频同步冻结，
+            // 这里通常只差一两度，看不出来，不是每帧的「钉」。
             final int posMs = mp.getCurrentPosition();
-            Runnable sync = new Runnable() {
-                @Override public void run() {
-                    if (coverPanel != null) coverPanel.syncToPosition(posMs);
-                }
-            };
-            if (Looper.myLooper() == Looper.getMainLooper()) sync.run();
-            else uiHandler.post(sync);
+            log("COVER", "续播: pos=" + posMs + " abs=" + coverAbsPos(posMs)
+                + " 角=" + (coverPanel != null ? coverPanel.debugAngle() : -1));
+            try {
+                if (coverPanel != null) coverPanel.syncToPosition(coverAbsPos(posMs));
+            } catch (Throwable ignored) {}
+            setPlayerState(PlayerState.PLAYING);
             startCursorFollow();
             boolean mergedMode = (mergedAudioFile != null && mergedAudioFile.exists());
             if (mergedMode) {
@@ -4251,7 +4355,12 @@ public class MainActivity extends Activity {
 
     /** 切换播放器状态并同步按钮文字 / 可点状态。顺序播放跨段时状态保持不变。 */
     private void setPlayerState(PlayerState s) {
+        PlayerState old = playerState;
         playerState = s;
+        if (old != s) {
+            log("COVER", "状态: " + old + " → " + s
+                + " 封面角=" + (coverPanel != null ? coverPanel.debugAngle() : -1));
+        }
         refreshPlayButton();
         updateCoverRotation();
     }
@@ -4262,7 +4371,9 @@ public class MainActivity extends Activity {
         Runnable r = new Runnable() {
             @Override public void run() {
                 if (coverPanel != null) {
-                    coverPanel.updateRotation(playerState == PlayerState.PLAYING);
+                    // 音频时钟还没走起来（pos 恒为 0）时不转，等 ticker 就绪后再开转，
+                    // 否则封面先空转，首次校正会把它拽回去 → 开局回抖。
+                    coverPanel.updateRotation(playerState == PlayerState.PLAYING && coverClockReady);
                 }
             }
         };
@@ -4299,6 +4410,12 @@ public class MainActivity extends Activity {
             TextView tvCoverHint = (TextView) findViewById(R.id.tvCoverHint);
             if (coverBox == null || ivCover == null || tvCoverHint == null) return;
             coverPanel = new CoverPanel(this, coverBox, ivCover, tvCoverHint);
+            // 封面旋转全链路日志：开局回抖、退后台错位都要拿日志定位
+            coverPanel.setLogSink(new CoverPanel.LogSink() {
+                @Override public void log(String msg) {
+                    MainActivity.this.log("COVER", msg);
+                }
+            });
             coverPanel.refresh();
         } catch (Throwable t) {
             log("WARN", "封面转盘初始化失败: " + t.getMessage());
@@ -4519,6 +4636,131 @@ public class MainActivity extends Activity {
     }
 
     /** 选完图后压缩保存。 */
+    /**
+     * 选好背景音乐：复制到 App 私有目录并记住路径。
+     *
+     * 为什么复制而不是直接用 content:// URI：
+     *   临时授权的 URI 重启后就失效了，背景音乐等于白选。
+     *   复制到私有目录路径稳定，下次导出照样能混。
+     *   只保留一首（固定文件名覆盖），不会越攒越多。
+     */
+    private void onBgmPicked(final android.net.Uri uri) {
+        log("INFO", "背景音乐选择结果 URI=" + uri);
+        if (tvStatus != null) tvStatus.setText("正在导入背景音乐…");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String err = null;
+                String savedPath = null;
+                try {
+                    File dir = new File(getFilesDir(), "bgm");
+                    if (!dir.exists() && !dir.mkdirs()) {
+                        throw new java.io.IOException("无法创建目录");
+                    }
+                    File out = new File(dir, "bgm" + guessAudioExt(uri));
+                    InputStream is = getContentResolver().openInputStream(uri);
+                    if (is == null) throw new java.io.IOException("打不开这个文件");
+                    FileOutputStream fos = new FileOutputStream(out);
+                    byte[] buf = new byte[65536];
+                    int n;
+                    long total = 0;
+                    try {
+                        while ((n = is.read(buf)) > 0) {
+                            fos.write(buf, 0, n);
+                            total += n;
+                            // 超过 200MB 就放弃：正常背景乐不会这么大
+                            if (total > 200L * 1024 * 1024) {
+                                throw new java.io.IOException("文件太大（超过 200MB）");
+                            }
+                        }
+                    } finally {
+                        try { is.close(); } catch (Throwable ignored) {}
+                        try { fos.close(); } catch (Throwable ignored) {}
+                    }
+                    if (out.length() <= 0) throw new java.io.IOException("文件是空的");
+                    savedPath = out.getAbsolutePath();
+                } catch (Throwable t) {
+                    err = (t.getMessage() == null) ? t.toString() : t.getMessage();
+                    // 把完整堆栈写进应用日志，方便定位是权限、URI 还是磁盘问题
+                    StringWriter sw2 = new StringWriter();
+                    t.printStackTrace(new PrintWriter(sw2));
+                    log("ERROR", "背景音乐导入异常\n" + sw2.toString());
+                }
+
+                final String fErr = err;
+                final String fPath = savedPath;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (fErr != null) {
+                            if (tvStatus != null) tvStatus.setText("背景音乐导入失败：" + fErr);
+                            showToastLong("背景音乐导入失败：" + fErr);
+                            return;
+                        }
+                        BgmSettings.setMusicPath(MainActivity.this, fPath);
+                        AudioMetaPanel.notifyBgmChanged(MainActivity.this);
+                        if (tvStatus != null) tvStatus.setText("背景音乐已设置");
+                        showToast("背景音乐：" + BgmSettings.displayNameWithSize(MainActivity.this));
+                        log("INFO", "背景音乐已设置为 " + fPath
+                            + "，" + BgmSettings.humanSize(new File(fPath).length()));
+                    }
+                });
+            }
+        }, "tts-bgm-import").start();
+    }
+
+    /**
+     * 把混音诊断写到外部文件，方便排查。
+     * 位置：/storage/emulated/0/Android/data/io.github.myapp/files/混音诊断.txt
+     * 每次导出覆盖写，不会越攒越多。
+     */
+    private void writeMixDiag(String text) {
+        // 写到 Download/EdgeTTS/：和成品放一起，用户也能自己打开看
+        FileOutputStream fos = null;
+        try {
+            File base = Environment.getExternalStoragePublicDirectory(
+                Environment.DIRECTORY_DOWNLOADS);
+            File dir = new File(base, "EdgeTTS");
+            if (!dir.exists()) dir.mkdirs();
+            File f = new File(dir, "混音诊断.txt");
+            fos = new FileOutputStream(f);
+            fos.write(text.getBytes("UTF-8"));
+            fos.flush();
+            log("INFO", "混音诊断已写入：" + f.getAbsolutePath());
+            return;
+        } catch (Throwable t) {
+            log("WARN", "直接写诊断失败，改用 MediaStore: " + t.getMessage());
+        } finally {
+            if (fos != null) try { fos.close(); } catch (Throwable ignored) {}
+        }
+        // 分区存储下退回 MediaStore
+        try {
+            saveBytesToDownload("EdgeTTS/混音诊断.txt", text.getBytes("UTF-8"), "text/plain");
+        } catch (Throwable ignored) {}
+    }
+
+    /** 把混音失败原因截短，方便塞进状态栏。 */
+    private static String shortReason(String msg) {
+        if (msg == null) return "未知原因";
+        String m = msg.trim().replace('\n', ' ');
+        if (m.length() <= 90) return m;
+        return m.substring(0, 90) + "…";
+    }
+
+    /** 从 URI 猜扩展名；猜不到用 .mp3。 */
+    private String guessAudioExt(android.net.Uri uri) {
+        try {
+            String name = uri.getLastPathSegment();
+            if (name != null) {
+                int dot = name.lastIndexOf('.');
+                if (dot > 0 && dot < name.length() - 1) {
+                    String ext = name.substring(dot).toLowerCase(Locale.US);
+                    // 只接受字母数字的短扩展名，防止奇怪字符
+                    if (ext.length() <= 6 && ext.matches("\\.[a-z0-9]+")) return ext;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return ".mp3";
+    }
+
     private void onCoverPicked(final android.net.Uri uri) {
         tvStatus.setText("正在处理封面图片…");
         new Thread(new Runnable() {
@@ -5296,6 +5538,8 @@ public class MainActivity extends Activity {
 						currentAction = StopReason.NONE;
 						// 自然播放完成 → 回到初始状态，按钮变回「播放」
 						setPlayerState(PlayerState.IDLE);
+						// 自然播完 → 封面回到开始朝向（0°），与合并模式一致
+						if (coverPanel != null) coverPanel.resetRotation();
 						tvStatus.setText("全部朗读完成 ✓  —  共 " + chunks.size() + " 段");
 						hideProgress();
 						updateUiState(false);
@@ -5321,7 +5565,16 @@ public class MainActivity extends Activity {
 							boolean wantPaused = (playerState == PlayerState.PAUSED);
 							if (!wantPaused && (mp == null || !mp.isPlaying())) {
 								applyVolumeToPlayer();
+								// 封面对齐：这一段的 prepare 期间封面动画照跑、音频还没动，
+								// 封面会超前真实进度；音频真正开始的这一刻，按本段起点的
+								// 绝对播放位置把封面重新对齐（首段=0°，后续段落在累计位置），
+								// 否则开局/每段衔接 ticker 一校正就会往回抖一下。
+								log("COVER", "逐段onPrepared: 段=" + (idx + 1) + "/" + chunks.size()
+									+ " 封面角=" + (coverPanel != null ? coverPanel.debugAngle() : -1));
 								mp.start();
+								log("COVER", "逐段onPrepared: mp.start() 已执行, 角="
+									+ (coverPanel != null ? coverPanel.debugAngle() : -1)
+									+ " 时长=" + mp.getDuration());
 								highlightAndScrollChunk(chunkNow);
 								startCursorFollow();
 								tvStatus.setText("朗读 " + (idx + 1) + "/" + chunks.size());
@@ -5420,6 +5673,12 @@ public class MainActivity extends Activity {
     /** 真正开始播放。 */
     private void startPlaybackNow() {
         userStopped = false;
+        // 每次从头播放都重新等「音频时钟走起来」再开转（消除开局回抖）
+        coverClockReady = false;
+        coverClockStartMs = android.os.SystemClock.uptimeMillis();
+        log("COVER", "点击播放: 合并文件存在=" + (mergedAudioFile != null && mergedAudioFile.exists())
+            + " 段数=" + chunks.size() + " 封面角="
+            + (coverPanel != null ? coverPanel.debugAngle() : -1));
 
         // 优先播合并好的单文件
         if (mergedAudioFile != null && mergedAudioFile.exists()
@@ -5481,11 +5740,18 @@ public class MainActivity extends Activity {
                         // setPlayerState(PLAYING) 在 prepare 之前就触发了旋转，
                         // 若不管它，封面会「抢跑」一小段，歌放完就停在几度上。
                         // 这里在音频真正开始的那一刻重新计时，末尾才能精确回正。
+                        log("COVER", "合并onPrepared: 时长=" + mp.getDuration()
+                            + " 钉前角=" + (coverPanel != null ? coverPanel.debugAngle() : -1));
+                        // 音频时钟走起来之前封面不转（pos 恒 0 时校正会拽回 → 开局回抖）
+                        coverClockReady = false;
+                        coverClockStartMs = android.os.SystemClock.uptimeMillis();
                         if (coverPanel != null) {
                             coverPanel.resetRotation();
                         }
                         mp.start();
-                        updateCoverRotation();   // PLAYING → 从正位重新开始转
+                        updateCoverRotation();   // 时钟未就绪，这里不会开转；由 ticker 就绪后开转
+                        log("COVER", "合并onPrepared: mp.start() 已执行, 角="
+                            + (coverPanel != null ? coverPanel.debugAngle() : -1));
                         log("INFO", "开始播放：时长=" + mp.getDuration() + "ms，"
                             + "WordBoundary=" + mergedWordBoundaries.size() + " 个，"
                             + "音频=" + file.getName() + "，文本=" + etInput.getText().length() + " 字");
@@ -5506,6 +5772,10 @@ public class MainActivity extends Activity {
                                 @Override public void run() {
                                     // 自然播放完成 → 回到初始状态，按钮变回「播放」
                                     setPlayerState(PlayerState.IDLE);
+                                    // 自然播完 → 封面强制回到开始朝向（0°）。
+                                    // 退后台时动画帧冻结、音频照常走，回前台往往已播完，
+                                    // 播放器 stopRotation 定格的是冻结瞬间的任意角度（曾出现 90°）。
+                                    if (coverPanel != null) coverPanel.resetRotation();
                                     tvStatus.setText("全部朗读完成 ✓");
                                     hideProgress();
                                     updateUiState(false);
@@ -5599,6 +5869,111 @@ public class MainActivity extends Activity {
         });
     }
 
+    /**
+     * 如果选了背景音乐，就把人声和它混成一个新 mp3；否则原样返回。
+     *
+     * 为什么在内存里转一手：
+     *   导出流程后面还要写 ID3 标签、算 md5，都基于最终字节。
+     *   先混音再写标签，成品才是「人声 + 背景乐 + 完整标签」。
+     *
+     * 失败不影响导出：混音只是增强，失败就回退成纯人声，并在状态栏说明。
+     */
+    private byte[] mixBgmIfNeeded(byte[] voiceData) {
+        if (voiceData == null || voiceData.length == 0) return voiceData;
+        if (!BgmSettings.hasMusic(this)) {
+            log("INFO", "未选择背景音乐，直接导出人声");
+            writeMixDiag("=== 背景音乐混音诊断 ===\n时间: " + new java.util.Date()
+                + "\n结果: 未选择背景音乐（或选中的文件已丢失），本次导出为纯人声\n");
+            return voiceData;
+        }
+        File voiceTmp = null;
+        File mixedTmp = null;
+        final StringBuilder diag = new StringBuilder();
+        diag.append("=== 背景音乐混音诊断 ===\n");
+        diag.append("时间: ").append(new java.util.Date()).append("\n");
+        try {
+            final int vol = BgmSettings.getVolume(this);
+            runOnUiThread(new Runnable() {
+                @Override public void run() { tvStatus.setText("正在混入背景音乐…"); }
+            });
+            log("INFO", "开始混音：人声 " + (voiceData.length / 1024) + " KB，音量 " + vol + "%");
+
+            File dir = getCacheDir();
+            voiceTmp = new File(dir, "mix_voice_" + System.currentTimeMillis() + ".mp3");
+            mixedTmp = new File(dir, "mix_out_" + System.currentTimeMillis() + ".mp3");
+
+            FileOutputStream fos = new FileOutputStream(voiceTmp);
+            fos.write(voiceData);
+            fos.close();
+
+            // 自检 1：原生库到底有没有解压到磁盘（没解压的话 FFmpeg 一定加载失败）
+            try {
+                String nativeDir = getApplicationInfo().nativeLibraryDir;
+                File so = new File(nativeDir, "libffmpegkit.so");
+                String line = "原生库目录=" + nativeDir
+                    + " libffmpegkit.so=" + (so.exists() ? "存在(" + so.length() + "字节)" : "缺失");
+                log("INFO", line);
+                diag.append(line).append("\n");
+            } catch (Throwable t) {
+                log("WARN", "读原生库目录失败: " + t.getMessage());
+            }
+            // 自检 2：跑一次 -version，确认 FFmpeg 真的能起来
+            String probe = AudioMixer.probe();
+            log("INFO", "FFmpeg 自检：" + probe);
+            diag.append("FFmpeg 自检: ").append(probe).append("\n");
+
+            File bgm = new File(BgmSettings.getMusicPath(this));
+            String bgmLine = "背景音乐文件: " + bgm.getAbsolutePath()
+                + " (存在=" + bgm.exists() + ", 大小=" + (bgm.length() / 1024) + " KB)"
+                + " 音量=" + vol + "%";
+            log("INFO", bgmLine);
+            diag.append(bgmLine).append("\n");
+            diag.append("人声字节数: ").append(voiceData.length).append("\n");
+            AudioMixer.Result r = AudioMixer.mix(voiceTmp, bgm, vol, mixedTmp);
+            log("INFO", "混音参数：ffmpeg " + r.command);
+            log(r.ok ? "INFO" : "WARN", "混音结果：" + r.message);
+            diag.append("参数: ffmpeg ").append(r.command).append("\n");
+            diag.append("结果: ").append(r.message).append("\n");
+            diag.append("输出文件: ").append(r.output == null ? "null"
+                : (r.output.getAbsolutePath() + " 大小=" + r.output.length())).append("\n");
+
+            if (!r.ok || r.output == null || !r.output.exists() || r.output.length() == 0) {
+                diag.append("不满足成功条件，回退纯人声\n");
+                writeMixDiag(diag.toString());
+                final String why = shortReason(r.message);
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        // 状态栏里留一句，用户能截图给我看
+                        if (tvStatus != null) tvStatus.setText("混音失败（已导出纯人声）：" + why);
+                        showToastLong("混音失败：" + why);
+                    }
+                });
+                return voiceData;
+            }
+
+            // 读回混音结果
+            FileInputStream fis = new FileInputStream(r.output);
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = fis.read(buf)) > 0) baos.write(buf, 0, n);
+            fis.close();
+            byte[] mixed = baos.toByteArray();
+            log("INFO", "混音完成：" + (mixed.length / 1024) + " KB");
+            diag.append("混音后字节数: ").append(mixed.length).append("\n");
+            writeMixDiag(diag.toString());
+            return mixed;
+        } catch (Throwable t) {
+            log("WARN", "混音异常，回退纯人声：" + t.getMessage());
+            diag.append("异常: ").append(t.toString()).append("\n");
+            writeMixDiag(diag.toString());
+            return voiceData;
+        } finally {
+            try { if (voiceTmp != null && voiceTmp.exists()) voiceTmp.delete(); } catch (Throwable ignored) {}
+            try { if (mixedTmp != null && mixedTmp.exists()) mixedTmp.delete(); } catch (Throwable ignored) {}
+        }
+    }
+
     private void doSave() {
         if (chunks.isEmpty()) { showToast("没有可保存的结果"); return; }
 
@@ -5629,6 +6004,9 @@ public class MainActivity extends Activity {
 							// fallback：重新合并
 							data = collectChunkBytes();
 						}
+						// ===== 背景音乐混音 =====
+						// 在保存之前做：混完的字节直接落盘，后面写标签/md5 都基于成品
+						data = mixBgmIfNeeded(data);
 						String fileAbs = saveBytesToDownload(fileRel, data, "audio/mpeg");
 						log("INFO", "已保存：" + fileAbs + " （" + chunks.size() + " 段合并）");
 						// 记录产物路径 + 配置签名，下次同样的配置可直接复用
@@ -5867,6 +6245,15 @@ public class MainActivity extends Activity {
             return;
         }
 
+        if (requestCode == AudioMetaPanel.REQUEST_PICK_BGM) {
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+                tvStatus.setText("已取消选择背景音乐");
+                return;
+            }
+            onBgmPicked(data.getData());
+            return;
+        }
+
         if (requestCode == REQUEST_OPEN_DOCUMENT) {
             if (resultCode != RESULT_OK || data == null) return;
             final Uri uri = data.getData();
@@ -5987,6 +6374,13 @@ public class MainActivity extends Activity {
 					ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
 					cm.setPrimaryClip(ClipData.newPlainText("EdgeTTS日志", text));
 					showToast("已复制到剪贴板");
+				}
+			})
+			.setNeutralButton("清空", new DialogInterface.OnClickListener() {
+				@Override public void onClick(DialogInterface dialog, int which) {
+					synchronized (logBuffer) { logBuffer.setLength(0); }
+					log("INFO", "日志已清空");
+					showToast("日志已清空");
 				}
 			})
 			.setNegativeButton("关闭", null)

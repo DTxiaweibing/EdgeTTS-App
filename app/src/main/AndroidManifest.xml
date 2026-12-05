@@ -16,8 +16,10 @@
     <!-- 删除非媒体文件（.ttsmap）和重装前的旧文件需要它 -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
 
+    <!-- extractNativeLibs：FFmpeg 的 .so 必须解压到磁盘才能 loadLibrary -->
     <application
         android:allowBackup="true"
+        android:extractNativeLibs="true"
         android:icon="@drawable/ic_launcher"
         android:label="@string/app_name"
         android:theme="@style/AppTheme"

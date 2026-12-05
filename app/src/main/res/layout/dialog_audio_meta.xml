@@ -1,26 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 歌曲信息编辑面板：改一个字就自动保存，没有确认按钮 -->
+<!--
+  歌曲信息 + 背景音乐面板
+  · 改动即时保存，没有确认按钮
+  · 6 个信息字段 + 2 行背景音乐（选曲、音量）
+  · 行高压缩到 34dp、标签间距 2dp，保证小屏也能一屏放下
+-->
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:maxHeight="420dp">
+    android:maxHeight="440dp">
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:paddingHorizontal="18dp"
-        android:paddingTop="6dp"
-        android:paddingBottom="4dp">
-
-        <TextView
-            android:id="@+id/tvMetaHint"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="填写后立即保存，导出 mp3 时自动写入"
-            android:textSize="11sp"
-            android:textColor="@color/textSub"
-            android:paddingBottom="8dp" />
+        android:paddingHorizontal="16dp"
+        android:paddingTop="10dp"
+        android:paddingBottom="8dp">
 
         <TextView style="@style/MetaLabel" android:text="标题" />
         <EditText
@@ -64,6 +60,89 @@
             android:hint="例如：2026"
             android:inputType="number"
             android:maxLength="4" />
+
+        <!-- ========== 背景音乐 ========== -->
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="背景音乐"
+            android:textSize="11sp"
+            android:textStyle="bold"
+            android:textColor="@color/accent"
+            android:paddingBottom="2dp" />
+
+        <!-- 第一行：选曲 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="34dp"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="52dp"
+                android:text="音乐"
+                android:textSize="12sp"
+                android:textColor="@color/textSub" />
+
+            <TextView
+                android:id="@+id/tvBgmName"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:layout_marginEnd="6dp"
+                android:maxLines="1"
+                android:ellipsize="middle"
+                android:text="未选择"
+                android:textSize="12sp"
+                android:textColor="@color/textMain" />
+
+            <TextView
+                android:id="@+id/btnBgmPick"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:paddingHorizontal="10dp"
+                android:gravity="center"
+                android:background="@drawable/bg_cover_hint"
+                android:text="选择"
+                android:textSize="12sp"
+                android:textColor="@color/textMain" />
+        </LinearLayout>
+
+        <!-- 第二行：音量 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="34dp"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="52dp"
+                android:text="音量"
+                android:textSize="12sp"
+                android:textColor="@color/textSub" />
+
+            <SeekBar
+                android:id="@+id/seekBgmVolume"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:max="100"
+                android:progress="30" />
+
+            <TextView
+                android:id="@+id/tvBgmVolume"
+                android:layout_width="38dp"
+                android:layout_height="wrap_content"
+                android:gravity="end"
+                android:text="30%"
+                android:textSize="12sp"
+                android:textColor="@color/textSub" />
+        </LinearLayout>
 
     </LinearLayout>
 </ScrollView>

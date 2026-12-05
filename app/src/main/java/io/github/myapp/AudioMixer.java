@@ -1,0 +1,190 @@
+package io.github.myapp;
+
+import com.arthenica.ffmpegkit.FFmpegKit;
+import com.arthenica.ffmpegkit.FFmpegSession;
+import com.arthenica.ffmpegkit.ReturnCode;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * 把人声和背景音乐混成一个 mp3 —— 导出时真正产出「人声 + 背景乐」的成品。
+ *
+ * 为什么要 FFmpeg：
+ *   Android 系统只有解码器，没有 MP3 编码器。混音必须先解成 PCM、
+ *   按样本相加、再编码回 mp3，这整套只有 FFmpeg 能可靠完成。
+ *
+ * 为什么用 executeWithArguments 而不是 execute(字符串)：
+ *   拼字符串要靠「加引号」来区分参数，路径里有空格/中文、滤镜里有
+ *   [ ] ; = 这些符号时很容易被拆错，导致 ffmpeg 报「No such filter」之类
+ *   莫名其妙的错误。直接传 String[] 数组，参数边界由数组决定，
+ *   完全不用转义。
+ *
+ * 混音策略：
+ *   人声是主体，时长由它决定；背景音乐用 -stream_loop -1 无限循环铺满，
+ *   amix 的 duration=first 保证到人声结束就收尾。
+ *   2 分钟的背景乐配 12 分钟人声也不会中途静音。
+ *
+ * 音量处理：
+ *   normalize=0 必须加 —— 默认 amix 会把两路各降一半，人声听起来发闷。
+ */
+public final class AudioMixer {
+
+    private AudioMixer() {}
+
+    /** 混音结果。 */
+    public static class Result {
+        public boolean ok;
+        /** 混音后的文件；失败时为 null。 */
+        public File output;
+        /** 失败原因 / 成功说明。 */
+        public String message;
+        /** 实际执行的参数（排查用）。 */
+        public String command;
+    }
+
+    /**
+     * 探测 FFmpeg 是否可用（原生库有没有打进 APK）。
+     * 返回版本字符串或错误说明。
+     */
+    public static String probe() {
+        try {
+            FFmpegSession s = FFmpegKit.executeWithArguments(new String[]{"-version"});
+            String out = null;
+            try { out = s.getOutput(); } catch (Throwable ignored) {}
+            if (ReturnCode.isSuccess(s.getReturnCode()) && out != null && out.length() > 0) {
+                String first = out.trim();
+                int nl = first.indexOf('\n');
+                if (nl > 0) first = first.substring(0, nl);
+                return first;
+            }
+            return "FFmpeg 返回失败" + (out != null ? "：" + tail(out, 200) : "");
+        } catch (Throwable t) {
+            return "FFmpeg 原生库加载失败："
+                + (t.getMessage() == null ? t.toString() : t.getMessage());
+        }
+    }
+
+    /**
+     * 混合人声与背景音乐。
+     *
+     * @param voice     人声 mp3（时长基准）
+     * @param bgm       背景音乐（循环铺满人声长度）
+     * @param volumePct 背景音乐音量 0-100
+     * @param out       输出文件（已存在会被覆盖）
+     */
+    public static Result mix(File voice, File bgm, int volumePct, File out) {
+        Result r = new Result();
+        if (voice == null || !voice.exists() || voice.length() == 0) {
+            r.message = "人声文件不存在";
+            return r;
+        }
+        if (bgm == null || !bgm.exists() || bgm.length() == 0) {
+            r.message = "背景音乐文件不存在：" + (bgm == null ? "未设置" : bgm.getAbsolutePath());
+            return r;
+        }
+        if (out == null) {
+            r.message = "输出路径为空";
+            return r;
+        }
+        if (volumePct < 0) volumePct = 0;
+        if (volumePct > 100) volumePct = 100;
+        float vol = volumePct / 100f;
+
+        try {
+            if (out.exists() && !out.delete()) {
+                r.message = "无法覆盖已有输出文件";
+                return r;
+            }
+
+            String[] args = buildArguments(voice, bgm, vol, out);
+            r.command = join(args);
+
+            FFmpegSession session = FFmpegKit.executeWithArguments(args);
+            ReturnCode rc = session.getReturnCode();
+
+            if (ReturnCode.isSuccess(rc) && out.exists() && out.length() > 0) {
+                r.ok = true;
+                r.output = out;
+                r.message = "混音完成：" + (out.length() / 1024) + " KB";
+                return r;
+            }
+
+            // 失败：尽量把 ffmpeg 自己说的话带回去
+            String logs = null;
+            String fail = null;
+            try { logs = session.getOutput(); } catch (Throwable ignored) {}
+            try { fail = session.getFailStackTrace(); } catch (Throwable ignored) {}
+            StringBuilder sb = new StringBuilder("FFmpeg 混音失败（返回码 ")
+                .append(rc == null ? "null" : rc.toString()).append("）");
+            if (logs != null && logs.trim().length() > 0) {
+                sb.append(" 输出：").append(tail(logs, 300));
+            }
+            if (fail != null && fail.trim().length() > 0) {
+                sb.append(" 堆栈：").append(tail(fail, 200));
+            }
+            r.message = sb.toString();
+            return r;
+        } catch (Throwable t) {
+            // 典型情况：libffmpegkit.so 没打包进 APK
+            r.message = "混音异常：" + (t.getMessage() == null ? t.toString() : t.getMessage());
+            return r;
+        }
+    }
+
+    /**
+     * 组装参数数组（不含 "ffmpeg" 本身）。
+     *
+     *   -y                    覆盖输出
+     *   -i voice              第 0 路：人声
+     *   -stream_loop -1       第 1 路无限循环
+     *   -i bgm
+     *   -filter_complex ...   [1:a]volume=X[bg] → [0:a][bg]amix
+     *   -c:a libmp3lame       编码 mp3（audio 包自带 lame）
+     */
+    private static String[] buildArguments(File voice, File bgm, float vol, File out) {
+        String filter = "[1:a]volume=" + vol + "[bg];"
+                      + "[0:a][bg]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]";
+
+        List<String> a = new ArrayList<String>();
+        a.add("-y");
+        a.add("-i");
+        a.add(voice.getAbsolutePath());
+        a.add("-stream_loop");
+        a.add("-1");
+        a.add("-i");
+        a.add(bgm.getAbsolutePath());
+        a.add("-filter_complex");
+        a.add(filter);
+        a.add("-map");
+        a.add("[a]");
+        a.add("-c:a");
+        a.add("libmp3lame");
+        a.add("-b:a");
+        a.add("128k");
+        a.add("-map_metadata");
+        a.add("-1");
+        a.add(out.getAbsolutePath());
+        return a.toArray(new String[0]);
+    }
+
+    /** 把参数拼成一行给人看（仅日志用，不用于执行）。 */
+    private static String join(String[] args) {
+        StringBuilder sb = new StringBuilder();
+        for (String s : args) {
+            if (sb.length() > 0) sb.append(' ');
+            if (s.indexOf(' ') >= 0) sb.append('"').append(s).append('"');
+            else sb.append(s);
+        }
+        return sb.toString();
+    }
+
+    /** 取尾部 n 个字符，避免把几万行塞进日志。 */
+    private static String tail(String s, int n) {
+        if (s == null) return null;
+        String t = s.trim();
+        if (t.length() <= n) return t;
+        return "…" + t.substring(t.length() - n);
+    }
+}

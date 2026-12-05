@@ -28,24 +28,27 @@
         <item name="android:background">@drawable/bg_btn_danger</item>
     </style>
 
-    <!-- ===== 歌曲信息面板 ===== -->
+    <!-- ===== 歌曲信息面板 =====
+         高度压缩：标签 11sp + 间距 2dp，输入框 34dp，
+         6 个字段 + 2 行背景音乐才能在小屏上一屏放下 -->
     <style name="MetaLabel">
         <item name="android:layout_width">match_parent</item>
         <item name="android:layout_height">wrap_content</item>
-        <item name="android:textSize">12sp</item>
+        <item name="android:textSize">11sp</item>
         <item name="android:textColor">@color/textSub</item>
-        <item name="android:paddingTop">8dp</item>
-        <item name="android:paddingBottom">2dp</item>
+        <item name="android:paddingTop">3dp</item>
+        <item name="android:paddingBottom">1dp</item>
     </style>
 
     <style name="MetaInput">
         <item name="android:layout_width">match_parent</item>
-        <item name="android:layout_height">42dp</item>
-        <item name="android:textSize">14sp</item>
+        <item name="android:layout_height">34dp</item>
+        <item name="android:textSize">13sp</item>
         <item name="android:textColor">@color/textMain</item>
         <item name="android:textColorHint">#B4BDB8</item>
         <item name="android:background">@drawable/bg_meta_input</item>
-        <item name="android:paddingHorizontal">10dp</item>
+        <item name="android:paddingHorizontal">8dp</item>
+        <item name="android:paddingVertical">0dp</item>
         <item name="android:singleLine">true</item>
         <item name="android:saveEnabled">false</item>
         <item name="android:freezesText">false</item>

@@ -27,8 +27,8 @@ android {
         // 内容会延伸到状态栏下面，需要自行处理窗口边距后再调高
         targetSdk = 34
         // versionCode：整数，每次发布都要比上次大；versionName：显示给用户的版本名
-        versionCode = 2
-        versionName = '1.1'
+        versionCode = 3
+        versionName = '1.2'
     }
 
     // Java 语法版本
@@ -55,6 +55,6 @@ android {
 dependencies {
     // 本地 jar：tts-edge-java + 传递依赖（手动下载，避免 AIDE 漏拉传递依赖）
     implementation fileTree(dir: 'libs', include: ['*.jar'])
-	implementation "androidx.media3:media3-exoplayer:1.11.1"
-    implementation "androidx.media3:media3-ui:1.11.1"
+    // 背景音乐混音用 FFmpeg：jar 在 libs/ffmpeg-kit-audio.jar，
+    // 原生库在 src/main/jniLibs/arm64-v8a/（手动放置，AIDE+ 不走 Gradle 下载）
 }

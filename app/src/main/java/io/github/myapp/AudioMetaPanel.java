@@ -72,6 +72,7 @@ public final class AudioMetaPanel {
         final EditText etArtist = (EditText) root.findViewById(R.id.etMetaArtist);
         final EditText etAlbum = (EditText) root.findViewById(R.id.etMetaAlbum);
         final EditText etAlbumArtist = (EditText) root.findViewById(R.id.etMetaAlbumArtist);
+        final EditText etCopyright = (EditText) root.findViewById(R.id.etMetaCopyright);
         final EditText etGenre = (EditText) root.findViewById(R.id.etMetaGenre);
         final EditText etYear = (EditText) root.findViewById(R.id.etMetaYear);
         final TextView tvBgmName = (TextView) root.findViewById(R.id.tvBgmName);
@@ -84,12 +85,45 @@ public final class AudioMetaPanel {
         setText(etArtist, meta.artist);
         setText(etAlbum, meta.album);
         setText(etAlbumArtist, meta.albumArtist);
+        setText(etCopyright, meta.copyright);
         setText(etGenre, meta.genre);
         setText(etYear, meta.year);
 
+        // 标题自动跟随导入文档名：只要有导入文档就自动填，省去手动输入。
+        // 哪怕上一个也是导入、换了文档，打开面板也会自动带上新文档名。
+        // 只有手敲的文本（查不到导入记录）才需要自己填——此时保留用户已填标题。
+        if (activity instanceof MainActivity) {
+            final String imported = ((MainActivity) activity).currentImportedTitle();
+            if (imported != null && imported.length() > 0) {
+                // 当前文本对应导入文档：
+                // 标题是自动带出的 or 还没填过 → 跟随文档名（换文档也自动换名）
+                // 用户已手动改过标题（接管了）→ 不再覆盖，尊重手填
+                if (meta.titleFromImport || meta.title == null || meta.title.trim().isEmpty()) {
+                    if (!imported.equals(meta.title)) {
+                        meta.title = imported;
+                        setText(etTitle, imported);   // 会同步触发 Saver，把 title 再设一遍，无害
+                    }
+                    // 标记要在 setText 之后置：否则 Saver 会把标记清掉
+                    meta.titleFromImport = true;
+                    meta.save(activity);
+                }
+            } else if (meta.titleFromImport) {
+                // 文本不再对应任何导入文档（被手动改过 / 换成手敲文本）：
+                // 清掉之前自动带出的标题，回到自己填的状态
+                meta.title = "";
+                meta.titleFromImport = false;
+                setText(etTitle, "");
+                meta.save(activity);
+            }
+        }
+
         // 每个框改动即保存 —— 没有确认按钮，不用记着点哪里
         bind(etTitle, new Saver() {
-            @Override public void apply(String v) { meta.title = v; }
+            @Override public void apply(String v) {
+                // 用户手动改了标题就接管控制权：之后不再被导入文档名自动覆盖
+                if (meta.titleFromImport) meta.titleFromImport = false;
+                meta.title = v;
+            }
         }, meta, activity, onSaved);
         bind(etArtist, new Saver() {
             @Override public void apply(String v) { meta.artist = v; }
@@ -99,6 +133,9 @@ public final class AudioMetaPanel {
         }, meta, activity, onSaved);
         bind(etAlbumArtist, new Saver() {
             @Override public void apply(String v) { meta.albumArtist = v; }
+        }, meta, activity, onSaved);
+        bind(etCopyright, new Saver() {
+            @Override public void apply(String v) { meta.copyright = v; }
         }, meta, activity, onSaved);
         bind(etGenre, new Saver() {
             @Override public void apply(String v) { meta.genre = v; }

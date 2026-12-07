@@ -5,6 +5,7 @@ import com.arthenica.ffmpegkit.FFmpegSession;
 import com.arthenica.ffmpegkit.ReturnCode;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -38,6 +39,8 @@ public final class AudioMixer {
         public boolean ok;
         /** 混音后的文件；失败时为 null。 */
         public File output;
+        /** 混音后的字节；成功且 output 可用时它来自 output。 */
+        public byte[] data;
         /** 失败原因 / 成功说明。 */
         public String message;
         /** 实际执行的参数（排查用）。 */
@@ -63,6 +66,56 @@ public final class AudioMixer {
         } catch (Throwable t) {
             return "FFmpeg 原生库加载失败："
                 + (t.getMessage() == null ? t.toString() : t.getMessage());
+        }
+    }
+
+    /**
+     * 混合人声与背景音乐（字节输入版：人声直接给内存字节）。
+     *
+     * @param voiceData 人声 mp3 字节（时长基准）
+     * @param bgm       背景音乐（循环铺满人声长度）
+     * @param volumePct 背景音乐音量 0-100
+     * @param out       输出文件（已存在会被覆盖）
+     */
+    public static Result mix(byte[] voiceData, File bgm, int volumePct, File out) {
+        Result r = new Result();
+        if (voiceData == null || voiceData.length == 0) {
+            r.message = "人声数据为空";
+            return r;
+        }
+        if (bgm == null || !bgm.exists() || bgm.length() == 0) {
+            r.message = "背景音乐文件不存在：" + (bgm == null ? "未设置" : bgm.getAbsolutePath());
+            return r;
+        }
+        File voiceTmp = null;
+        try {
+            // 人声写临时文件喂给 ffmpeg（它要读文件路径）
+            File parent = out.getParentFile();
+            voiceTmp = File.createTempFile("mix_voice_", ".mp3",
+                parent != null ? parent : new File("."));
+            FileOutputStream fos = new FileOutputStream(voiceTmp);
+            fos.write(voiceData);
+            fos.close();
+            Result base = mix(voiceTmp, bgm, volumePct, out);
+            // 把字节也带上，调用方可以直接拿内存数据
+            if (base.ok && base.output != null && base.output.exists()) {
+                try {
+                    java.io.FileInputStream fis = new java.io.FileInputStream(base.output);
+                    java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream(
+                        (int) Math.min(base.output.length(), Integer.MAX_VALUE));
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = fis.read(buf)) > 0) baos.write(buf, 0, n);
+                    fis.close();
+                    base.data = baos.toByteArray();
+                } catch (Throwable ignored) {}
+            }
+            return base;
+        } catch (Throwable t) {
+            r.message = "混音异常：" + (t.getMessage() == null ? t.toString() : t.getMessage());
+            return r;
+        } finally {
+            try { if (voiceTmp != null && voiceTmp.exists()) voiceTmp.delete(); } catch (Throwable ignored) {}
         }
     }
 

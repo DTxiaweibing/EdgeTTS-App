@@ -16,6 +16,7 @@ import android.content.SharedPreferences;
  *   TPE1 → 艺术家
  *   TALB → 专辑
  *   TPE2 → 专辑艺术家
+ *   TCOP → 版权方
  *   TCON → 流派
  *   TYER → 年份
  *
@@ -34,9 +35,11 @@ public final class AudioMeta {
     private static final String PREFS = "audio_meta";
 
     private static final String K_TITLE = "title";
+    private static final String K_TITLE_FROM_IMPORT = "title_from_import";
     private static final String K_ARTIST = "artist";
     private static final String K_ALBUM = "album";
     private static final String K_ALBUM_ARTIST = "album_artist";
+    private static final String K_COPYRIGHT = "copyright";
     private static final String K_GENRE = "genre";
     private static final String K_YEAR = "year";
 
@@ -45,9 +48,16 @@ public final class AudioMeta {
 
     /** 字段值；空字符串表示不写该帧。 */
     public String title = "";
+    /**
+     * 标题是否是「跟随导入文档自动带出」的。
+     * true 时，一旦文本不再对应任何导入文档，面板就会把标题清回空，留给手动填。
+     * false（默认）表示标题是用户手动填的或从未设置，不受文档身份影响。
+     */
+    public boolean titleFromImport = false;
     public String artist = "";
     public String album = DEFAULT_ALBUM;
     public String albumArtist = "";
+    public String copyright = "";
     public String genre = "";
     public String year = "";
 
@@ -60,9 +70,11 @@ public final class AudioMeta {
         try {
             SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
             m.title = sp.getString(K_TITLE, "");
+            m.titleFromImport = sp.getBoolean(K_TITLE_FROM_IMPORT, false);
             m.artist = sp.getString(K_ARTIST, "");
             m.album = sp.getString(K_ALBUM, DEFAULT_ALBUM);
             m.albumArtist = sp.getString(K_ALBUM_ARTIST, "");
+            m.copyright = sp.getString(K_COPYRIGHT, "");
             m.genre = sp.getString(K_GENRE, "");
             m.year = sp.getString(K_YEAR, "");
         } catch (Throwable ignored) {}
@@ -76,9 +88,11 @@ public final class AudioMeta {
             SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
             sp.edit()
                 .putString(K_TITLE, nz(title))
+                .putBoolean(K_TITLE_FROM_IMPORT, titleFromImport)
                 .putString(K_ARTIST, nz(artist))
                 .putString(K_ALBUM, nz(album))
                 .putString(K_ALBUM_ARTIST, nz(albumArtist))
+                .putString(K_COPYRIGHT, nz(copyright))
                 .putString(K_GENRE, nz(genre))
                 .putString(K_YEAR, nz(year))
                 .apply();
@@ -97,7 +111,7 @@ public final class AudioMeta {
      */
     public boolean hasAny() {
         return !isBlank(title) || !isBlank(artist) || !isBlank(album)
-            || !isBlank(albumArtist) || !isBlank(genre) || !isBlank(year);
+            || !isBlank(albumArtist) || !isBlank(copyright) || !isBlank(genre) || !isBlank(year);
     }
 
     private static boolean isBlank(String s) {
@@ -114,6 +128,7 @@ public final class AudioMeta {
         add(out, "TPE1", artist);
         add(out, "TALB", album);
         add(out, "TPE2", albumArtist);
+        add(out, "TCOP", copyright);
         add(out, "TCON", genre);
         add(out, "TYER", year);
         return out;

@@ -46,20 +46,50 @@
             android:hint="通常同艺术家"
             android:inputType="text" />
 
-        <TextView style="@style/MetaLabel" android:text="流派" />
+        <TextView style="@style/MetaLabel" android:text="版权方" />
         <EditText
-            android:id="@+id/etMetaGenre"
+            android:id="@+id/etMetaCopyright"
             style="@style/MetaInput"
-            android:hint="例如：有声书"
+            android:hint="例如：刘慈欣 / 某某出版社"
             android:inputType="text" />
 
-        <TextView style="@style/MetaLabel" android:text="年份" />
-        <EditText
-            android:id="@+id/etMetaYear"
-            style="@style/MetaInput"
-            android:hint="例如：2026"
-            android:inputType="number"
-            android:maxLength="4" />
+        <!-- 流派 + 年份：同一行左右并排，省一行的垂直空间 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:layout_marginEnd="6dp"
+                android:orientation="vertical">
+
+                <TextView style="@style/MetaLabel" android:text="流派" />
+                <EditText
+                    android:id="@+id/etMetaGenre"
+                    style="@style/MetaInput"
+                    android:hint="例如：有声书"
+                    android:inputType="text" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView style="@style/MetaLabel" android:text="年份" />
+                <EditText
+                    android:id="@+id/etMetaYear"
+                    style="@style/MetaInput"
+                    android:hint="2026"
+                    android:inputType="number"
+                    android:maxLength="4" />
+            </LinearLayout>
+
+        </LinearLayout>
 
         <!-- ========== 背景音乐 ========== -->
         <TextView

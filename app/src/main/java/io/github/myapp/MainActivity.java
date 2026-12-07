@@ -196,6 +196,16 @@ public class MainActivity extends Activity {
     private volatile boolean uiBusy = false;
     /** 合并后的完整 mp3（合成完立刻生成，供播放/下载共用）。 */
     private File mergedAudioFile;
+    /**
+     * 已混好背景音乐的整体数据（内存驻留）。
+     *
+     * 需求：生成完音频当场就混音，不要等点「下载」才混 ——
+     * 这样导出一瞬间就能落盘，不用再等 ffmpeg。
+     * 存的是「人声 + 背景乐」混好的最终 mp3 字节；
+     * 未选背景音乐 / 混音失败时为 null（导出仍走纯人声路径）。
+     * 无效时机：下次生成 / 加载外部音频 / 选择新背景乐时清空，避免导出旧混音。
+     */
+    private byte[] mixedAudioData;
     /** 合并播放模式下的全局 WordBoundary：[startMs, endMs, charOffsetInFullText]，ms 是合并后绝对时间。 */
     private final List<long[]> mergedWordBoundaries = new ArrayList<long[]>();
     /** 合并后完整音频的总时长（毫秒），合成完时根据各段 MP3 长度估算。 */
@@ -966,6 +976,19 @@ public class MainActivity extends Activity {
             String title = getSharedPreferences(PREFS_IMPORT_MAP, MODE_PRIVATE)
                 .getString(key, null);
             if (title != null && !title.isEmpty()) return title;
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    /**
+     * 供歌曲信息面板读取：按「当前文本框内容」查它对应的导入文档标题。
+     * 手敲的文本查不到 → 返回 null，标题框保持空白让用户自己填。
+     */
+    public String currentImportedTitle() {
+        try {
+            String t = (etInput == null) ? "" : etInput.getText().toString();
+            String hit = lookupImportTitle(t == null ? "" : t);
+            if (hit != null && hit.length() > 0) return hit;
         } catch (Throwable ignored) {}
         return null;
     }
@@ -3267,6 +3290,7 @@ public class MainActivity extends Activity {
                         } catch (Exception ignored) {}
                     }
                     mergedAudioFile = null;
+                    mixedAudioData = null;   // 外部音频没有预混音，导出走纯人声
 
                     work.delete();
                     FileInputStream fis = new FileInputStream(src);
@@ -4697,6 +4721,8 @@ public class MainActivity extends Activity {
                         }
                         BgmSettings.setMusicPath(MainActivity.this, fPath);
                         AudioMetaPanel.notifyBgmChanged(MainActivity.this);
+                        // 换了背景乐，旧预混音作废：下一次生成才会重新混
+                        mixedAudioData = null;
                         if (tvStatus != null) tvStatus.setText("背景音乐已设置");
                         showToast("背景音乐：" + BgmSettings.displayNameWithSize(MainActivity.this));
                         log("INFO", "背景音乐已设置为 " + fPath
@@ -5110,6 +5136,7 @@ public class MainActivity extends Activity {
 					currentPlayIndex = 0;
 					prevPlayedMs = 0;
 					userStopped = false;
+					mixedAudioData = null;   // 新合成开始，旧预混音作废
 
 					final List<String> edgeLog = new ArrayList<String>();
 					int edgeLogged = 0;
@@ -5228,6 +5255,7 @@ public class MainActivity extends Activity {
 						if (!userStopped && !chunks.isEmpty()) {
 							// 合成完立刻合并成一个临时 mp3，供播放/下载共用
 							try {
+								mixedAudioData = null;   // 新一轮生成，旧混音作废
 								mergedAudioFile = new File(getCacheDir(), "edge_merged_" + System.currentTimeMillis() + ".mp3");
 								FileOutputStream fos = new FileOutputStream(mergedAudioFile);
 								fos.write(collectChunkBytes());
@@ -5313,6 +5341,10 @@ public class MainActivity extends Activity {
 								mergedWordBoundaries.clear();
 								mergedTotalDurationMs = 0;
 							}
+
+							// ===== 生成完当场混入背景音乐，存内存，导出时直接用 =====
+							mixNowIntoMemory();
+
 							final File merged = mergedAudioFile;
 							final int failedCount = failedSegments.size();
 							final String failedList = buildFailedList();
@@ -5870,7 +5902,62 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * 如果选了背景音乐，就把人声和它混成一个新 mp3；否则原样返回。
+     * 生成完立刻混入背景音乐，结果留在内存等导出。
+     *
+     * 需求：「混音不要等导出音频，生成好就混音，留在内存中等导出」——
+     * 点下载时直接用预混的字节落盘，导出瞬间完成，不再现场等 ffmpeg。
+     *
+     * 未选背景音乐 / 文件丢失 / 混音失败 → mixedAudioData = null，
+     * 导出自动回退纯人声，不影响保存。
+     *
+     * 调用时机：生成 worker 合并成 mergedAudioFile 之后。
+     */
+    private void mixNowIntoMemory() {
+        if (!BgmSettings.hasMusic(this)) {
+            mixedAudioData = null;
+            log("INFO", "未选择背景音乐，跳过预混音（导出为纯人声）");
+            return;
+        }
+        if (mergedAudioFile == null || !mergedAudioFile.exists() || mergedAudioFile.length() == 0) {
+            mixedAudioData = null;
+            log("WARN", "合并文件不可用，跳过预混音（导出回退纯人声）");
+            return;
+        }
+        try {
+            byte[] voice = collectMergedBytes();
+            if (voice == null || voice.length == 0) {
+                mixedAudioData = null;
+                log("WARN", "合并音频读取出错，跳过预混音");
+                return;
+            }
+            mixedAudioData = doMixInMemory(voice);
+            log("INFO", "预混音完成：" + (mixedAudioData == null ? 0 : mixedAudioData.length / 1024)
+                + " KB 已留在内存，导出时直接使用");
+        } catch (Throwable t) {
+            log("WARN", "预混音异常，导出回退纯人声：" + t.getMessage());
+            mixedAudioData = null;
+        }
+    }
+
+    /** 读取 mergedAudioFile 的全部字节（不存在返回 null）。 */
+    private byte[] collectMergedBytes() {
+        if (mergedAudioFile == null || !mergedAudioFile.exists()) return null;
+        try {
+            FileInputStream fis = new FileInputStream(mergedAudioFile);
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = fis.read(buf)) > 0) baos.write(buf, 0, n);
+            fis.close();
+            return baos.toByteArray();
+        } catch (Throwable t) {
+            log("WARN", "读取合并音频失败：" + t.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * 混入背景音乐（内存版）——成功返回混好字节，失败/未选 BGM 返回原人声。
      *
      * 为什么在内存里转一手：
      *   导出流程后面还要写 ID3 标签、算 md5，都基于最终字节。
@@ -5878,15 +5965,14 @@ public class MainActivity extends Activity {
      *
      * 失败不影响导出：混音只是增强，失败就回退成纯人声，并在状态栏说明。
      */
-    private byte[] mixBgmIfNeeded(byte[] voiceData) {
+    private byte[] doMixInMemory(byte[] voiceData) {
         if (voiceData == null || voiceData.length == 0) return voiceData;
         if (!BgmSettings.hasMusic(this)) {
-            log("INFO", "未选择背景音乐，直接导出人声");
+            log("INFO", "未选择背景音乐，本次为纯人声");
             writeMixDiag("=== 背景音乐混音诊断 ===\n时间: " + new java.util.Date()
-                + "\n结果: 未选择背景音乐（或选中的文件已丢失），本次导出为纯人声\n");
+                + "\n结果: 未选择背景音乐（或选中的文件已丢失），本次为纯人声\n");
             return voiceData;
         }
-        File voiceTmp = null;
         File mixedTmp = null;
         final StringBuilder diag = new StringBuilder();
         diag.append("=== 背景音乐混音诊断 ===\n");
@@ -5898,13 +5984,7 @@ public class MainActivity extends Activity {
             });
             log("INFO", "开始混音：人声 " + (voiceData.length / 1024) + " KB，音量 " + vol + "%");
 
-            File dir = getCacheDir();
-            voiceTmp = new File(dir, "mix_voice_" + System.currentTimeMillis() + ".mp3");
-            mixedTmp = new File(dir, "mix_out_" + System.currentTimeMillis() + ".mp3");
-
-            FileOutputStream fos = new FileOutputStream(voiceTmp);
-            fos.write(voiceData);
-            fos.close();
+            mixedTmp = new File(getCacheDir(), "mix_out_" + System.currentTimeMillis() + ".mp3");
 
             // 自检 1：原生库到底有没有解压到磁盘（没解压的话 FFmpeg 一定加载失败）
             try {
@@ -5929,7 +6009,7 @@ public class MainActivity extends Activity {
             log("INFO", bgmLine);
             diag.append(bgmLine).append("\n");
             diag.append("人声字节数: ").append(voiceData.length).append("\n");
-            AudioMixer.Result r = AudioMixer.mix(voiceTmp, bgm, vol, mixedTmp);
+            AudioMixer.Result r = AudioMixer.mix(voiceData, bgm, vol, mixedTmp);
             log("INFO", "混音参数：ffmpeg " + r.command);
             log(r.ok ? "INFO" : "WARN", "混音结果：" + r.message);
             diag.append("参数: ffmpeg ").append(r.command).append("\n");
@@ -5944,21 +6024,24 @@ public class MainActivity extends Activity {
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
                         // 状态栏里留一句，用户能截图给我看
-                        if (tvStatus != null) tvStatus.setText("混音失败（已导出纯人声）：" + why);
+                        if (tvStatus != null) tvStatus.setText("混音失败（将导出纯人声）：" + why);
                         showToastLong("混音失败：" + why);
                     }
                 });
                 return voiceData;
             }
 
-            // 读回混音结果
-            FileInputStream fis = new FileInputStream(r.output);
-            ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            byte[] buf = new byte[65536];
-            int n;
-            while ((n = fis.read(buf)) > 0) baos.write(buf, 0, n);
-            fis.close();
-            byte[] mixed = baos.toByteArray();
+            byte[] mixed = r.data;
+            if (mixed == null || mixed.length == 0) {
+                // data 没读回来（罕见），这里兜底重读一次
+                FileInputStream fis = new FileInputStream(r.output);
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = fis.read(buf)) > 0) baos.write(buf, 0, n);
+                fis.close();
+                mixed = baos.toByteArray();
+            }
             log("INFO", "混音完成：" + (mixed.length / 1024) + " KB");
             diag.append("混音后字节数: ").append(mixed.length).append("\n");
             writeMixDiag(diag.toString());
@@ -5969,7 +6052,6 @@ public class MainActivity extends Activity {
             writeMixDiag(diag.toString());
             return voiceData;
         } finally {
-            try { if (voiceTmp != null && voiceTmp.exists()) voiceTmp.delete(); } catch (Throwable ignored) {}
             try { if (mixedTmp != null && mixedTmp.exists()) mixedTmp.delete(); } catch (Throwable ignored) {}
         }
     }
@@ -5991,7 +6073,11 @@ public class MainActivity extends Activity {
 						// 合并所有段，存一个完整 mp3，文件名 = 导入的 txt 名（或时间戳）
 						String fileRel = "EdgeTTS/" + baseName + ".mp3";
 						byte[] data;
-						if (mergedAudioFile != null && mergedAudioFile.exists()) {
+						if (mixedAudioData != null && mixedAudioData.length > 0) {
+							// 生成完已预混好，直接用内存成品（不再现场混音）
+							data = mixedAudioData;
+							log("INFO", "导出使用预混音成品：" + (data.length / 1024) + " KB（生成时已混入背景乐）");
+						} else if (mergedAudioFile != null && mergedAudioFile.exists()) {
 							// 合成时已经合并过了，直接读临时文件
 							FileInputStream fis = new FileInputStream(mergedAudioFile);
 							ByteArrayOutputStream baos = new ByteArrayOutputStream();
@@ -6004,9 +6090,21 @@ public class MainActivity extends Activity {
 							// fallback：重新合并
 							data = collectChunkBytes();
 						}
-						// ===== 背景音乐混音 =====
-						// 在保存之前做：混完的字节直接落盘，后面写标签/md5 都基于成品
-						data = mixBgmIfNeeded(data);
+						if (BgmSettings.hasMusic(MainActivity.this)
+						    && (mixedAudioData == null || mixedAudioData.length == 0)) {
+							// 选了背景乐但没预混数据：换过背景乐 / 预混失败 / 加载的外部音频。
+							// 别静默导出纯人声，明确告诉用户。
+							log("INFO", "已选择背景音乐但无预混成品：本次导出为纯人声"
+								+ "（换背景乐或加载外部音频后，需重新生成才会带背景乐）");
+							final boolean generatedHere = audioSourceText != null;
+							if (generatedHere) {
+								runOnUiThread(new Runnable() {
+									@Override public void run() {
+										if (tvStatus != null) tvStatus.setText("未混入背景音乐（生成后换过背景乐，请重新生成）");
+									}
+								});
+							}
+						}
 						String fileAbs = saveBytesToDownload(fileRel, data, "audio/mpeg");
 						log("INFO", "已保存：" + fileAbs + " （" + chunks.size() + " 段合并）");
 						// 记录产物路径 + 配置签名，下次同样的配置可直接复用
@@ -6046,6 +6144,19 @@ public class MainActivity extends Activity {
 									etInput.getText().toString(), mergedWordBoundaries, mergedTotalDurationMs);
 								// 歌曲信息：标题留空就用文件名，其余按用户填的写
 								AudioMeta meta = AudioMeta.load(MainActivity.this);
+								if (meta.titleFromImport) {
+									// 标题是跟随导入文档自动带出的：
+									// 文档没换 → 保持；换文档 → 同步新名；
+									// 文本被手动改过（查不到导入记录）→ 自动标题失效，清掉重填
+									String imp = currentImportedTitle();
+									if (imp == null || imp.length() == 0) {
+										meta.title = "";
+										meta.titleFromImport = false;
+									} else if (!imp.equals(meta.title)) {
+										meta.title = imp;
+									}
+									meta.save(MainActivity.this);
+								}
 								if (meta.title == null || meta.title.trim().isEmpty()) {
 									meta.title = baseName;
 								}

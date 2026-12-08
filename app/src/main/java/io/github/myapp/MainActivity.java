@@ -6140,8 +6140,10 @@ public class MainActivity extends Activity {
 								byte[] syltFrame = meta.writeSylt ? SyltLyrics.buildFrame(
 									etInput.getText().toString(), mergedWordBoundaries, mergedTotalDurationMs) : null;
 								// 还要写一份 LRC 文本进 USLT：AIMP 等只认 USLT+LRC，只写 SYLT 不滚动
-								String lrcText = LrcLyrics.buildText(
-									etInput.getText().toString(), mergedWordBoundaries, mergedTotalDurationMs);
+								// USLT 里是带 [mm:ss.xx] 时间标签的 LRC，多数播放器会解析它并滚动，
+								// 所以它必须跟 SYLT 同一个开关走 —— 只关 SYLT 的话歌词照样会滚
+								String lrcText = meta.writeSylt ? LrcLyrics.buildText(
+									etInput.getText().toString(), mergedWordBoundaries, mergedTotalDurationMs) : null;
 								if (meta.titleFromImport) {
 									// 标题是跟随导入文档自动带出的：
 									// 文档没换 → 保持；换文档 → 同步新名；

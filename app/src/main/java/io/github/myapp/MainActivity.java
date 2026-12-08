@@ -3337,12 +3337,13 @@ public class MainActivity extends Activity {
                     // 必须是 final：下面的匿名 Runnable 要读它
                     final String lookupPath = lookupPathTmp;
                     final boolean mapOk = loadWordMap(lookupPath, origText);
-                    log("INFO", "映射表查找路径：" + mapPathFor(lookupPath)
-                        + "（" + (mapOk ? "命中" : "未命中") + "）");
+                    log("INFO", "映射表查找路径：" + mapPathFor(lookupPath) + "（" + (mapOk ? "命中" : "未命中") + "）");
 
-                    // 顺手把这份 mp3 自带的封面读出来，加载完显示到转盘上。
-                    // 传入原文，用于记录「这份封面属于哪份文档」，供后续解锁判断
+                    // 顺手把这份 mp3 自带的封面读出来显示到转盘上（同时记下归属，供解锁判断）
                     loadCoverFromAudio(lookupPath, origText[0]);
+
+                    // 同时把这份 mp3 的歌曲信息读进面板（标题/艺术家/专辑/两个歌词开关…）
+                    AudioMeta.loadFromAudioAsync(MainActivity.this, lookupPath, null);
 
                     // 记住真实位置：映射表要写回这里，下次就能直接本地命中
                     loadedSourcePath = (realPath != null && realPath.length() > 0)

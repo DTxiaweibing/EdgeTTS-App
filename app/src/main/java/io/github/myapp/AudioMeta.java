@@ -162,4 +162,76 @@ public final class AudioMeta {
         if (isBlank(value)) return;
         out.add(new String[]{id, value.trim()});
     }
+
+    /**
+     * 用 mp3 标签填充面板用的全部信息（加载音频时调用）。
+     *
+     * 恢复的内容：
+     *   · 艺术家 / 专辑 / 专辑艺术家 / 版权方 / 流派 / 年份（有值才覆盖）
+     *   · 标题（有值才覆盖，并复位 titleFromImport）
+     *   · 写入SYLT / 写入PRIV 两个开关 —— 按文件里实际有没有这两帧来定，
+     *     等于把「这份音频当初是怎么导出的」原样呈现出来
+     *
+     * 不动 BGM 和 BGM 音量：那是下次导出的偏好，跟具体某份音频无关。
+     *
+     * 只覆盖「标签里确实有值」的字段，没有的保持原样，不会清空用户刚填的内容。
+     *
+     * @param tags 从 mp3 读出的标签；null 直接返回 false
+     * @return 是否填充了任何字段
+     */
+    public boolean fillFromTags(Mp3Tag.Tags tags) {
+        if (tags == null) return false;
+        boolean any = false;
+        String v;
+        v = tags.text("TIT2"); if (v.length() > 0) { title = v; titleFromImport = false; any = true; }
+        v = tags.text("TPE1"); if (v.length() > 0) { artist = v; any = true; }
+        v = tags.text("TALB"); if (v.length() > 0) { album = v; any = true; }
+        v = tags.text("TPE2"); if (v.length() > 0) { albumArtist = v; any = true; }
+        v = tags.text("TCOP"); if (v.length() > 0) { copyright = v; any = true; }
+        v = tags.text("TCON"); if (v.length() > 0) { genre = v; any = true; }
+        v = tags.text("TYER"); if (v.length() > 0) { year = v; any = true; }
+        // 开关按文件实际内容还原：有 SYLT 帧就是「是」，没有就是「否」。
+        // 这比读 SharedPreferences 更准 —— 它反映的是这份音频真实的构成。
+        writeSylt = tags.hasSylt;
+        writePriv = tags.hasPriv;
+        return any;
+    }
+
+    /**
+     * 从 mp3 读歌曲信息并落盘（后台线程读文件，回主线程写配置）。
+     *
+     * 恢复面板里除了 BGM / BGM 音量之外的全部内容：
+     * 标题、艺术家、专辑、专辑艺术家、版权方、流派、年份，
+     * 以及「写入SYLT / 写入PRIV」两个开关（按文件里有没有这两帧来定）。
+     *
+     * 读不到标签或标签为空就什么都不做，不会把面板清空。
+     *
+     * @param ctx      上下文，用来读写配置
+     * @param mp3Path  音频路径
+     * @param onDone   完成后在主线程回调（可为 null），用于打日志
+     */
+    public static void loadFromAudioAsync(final Context ctx, final String mp3Path,
+                                          final Runnable onDone) {
+        if (ctx == null || mp3Path == null) return;
+        final Context app = ctx.getApplicationContext() == null ? ctx : ctx.getApplicationContext();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                Mp3Tag.Tags tags = null;
+                try {
+                    java.io.File f = new java.io.File(mp3Path);
+                    if (f.exists() && f.length() > 0) tags = Mp3Tag.read(f);
+                } catch (Throwable ignored) {}
+                if (tags == null) return;
+                final Mp3Tag.Tags got = tags;
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
+                    @Override public void run() {
+                        AudioMeta m = load(app);
+                        if (!m.fillFromTags(got)) return;
+                        m.save(app);
+                        if (onDone != null) onDone.run();
+                    }
+                });
+            }
+        }, "tts-meta-read").start();
+    }
 }

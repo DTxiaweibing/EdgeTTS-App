@@ -62,6 +62,27 @@ public final class Mp3Tag {
         public String coverMime;
         /** ID3 标签占用的总字节数（含头），0 表示没有标签。 */
         public int tagLength;
+
+        /**
+         * 文本帧（歌名 / 艺术家 / 专辑等），键是帧 ID（TIT2、TPE1 …），
+         * 值是解出来的字符串。没有的帧不会出现在里面。
+         *
+         * 用 Map 而不是一堆字段：以后要加新帧（比如 TCOM 作曲）不用改这里。
+         */
+        public final java.util.Map<String, String> texts =
+            new java.util.LinkedHashMap<String, String>();
+
+        /** 文件里有没有 SYLT 同步歌词帧。 */
+        public boolean hasSylt;
+        /** 文件里有没有 PRIV 私有帧（本 App 的映射表）。 */
+        public boolean hasPriv;
+
+        /** 取某个文本帧；没有返回空串（调用方不用判空）。 */
+        public String text(String frameId) {
+            if (frameId == null) return "";
+            String v = texts.get(frameId);
+            return v == null ? "" : v;
+        }
     }
 
     // ======================= 读取 =======================
@@ -119,9 +140,17 @@ public final class Mp3Tag {
                 consumed += fsize;
 
                 if ("PRIV".equals(fid)) {
+                    out.hasPriv = true;
                     parsePriv(body, out);
                 } else if ("APIC".equals(fid)) {
                     parseApic(body, out);
+                } else if ("SYLT".equals(fid)) {
+                    // 只记「有没有」，歌词内容交给播放器/映射表，不用再解一遍
+                    out.hasSylt = true;
+                } else if (fid.charAt(0) == 'T') {
+                    // TXXX 是「自定义键值」不是普通文本帧，单独跳过，
+                    // 免得把键名当成值读出来
+                    if (!"TXXX".equals(fid)) parseText(body, fid, out);
                 }
             }
         } catch (Throwable t) {
@@ -130,6 +159,48 @@ public final class Mp3Tag {
             if (in != null) try { in.close(); } catch (Throwable ignored) {}
         }
         return out;
+    }
+
+    /**
+     * 解析一个文本帧（TIT2 / TPE1 / TALB …）。
+     *
+     * 帧体结构：编码标识(1) + 文本。四种编码按 ID3 规范处理：
+     *   0 = ISO-8859-1，1 = UTF-16（带 BOM），2 = UTF-16BE，3 = UTF-8。
+     * 我们自己写的是 1（UTF-16 + BOM），但读的时候要能认全，
+     * 否则被其它工具（AIMP、TagScanner）改过的文件会读成乱码或空。
+     */
+    private static void parseText(byte[] body, String frameId, Tags out) {
+        try {
+            if (body.length < 2) return;
+            int enc = body[0] & 0xFF;
+            String text;
+            if (enc == 1 || enc == 2) {
+                // UTF-16：跳过 BOM（如果有），按 BOM 决定字节序
+                int start = 1;
+                boolean le = true;
+                if (body.length >= 3 && (body[1] & 0xFF) == 0xFF && (body[2] & 0xFF) == 0xFE) {
+                    start = 3; le = true;
+                } else if (body.length >= 3 && (body[1] & 0xFF) == 0xFE && (body[2] & 0xFF) == 0xFF) {
+                    start = 3; le = false;
+                } else if (enc == 2) {
+                    le = false;   // UTF-16BE 没有 BOM
+                }
+                int len = body.length - start;
+                // 去掉结尾的 0 终止符（UTF-16 是两字节对齐的 0）
+                while (len >= 2 && body[start + len - 1] == 0 && body[start + len - 2] == 0) len -= 2;
+                text = new String(body, start, len, le ? "UTF-16LE" : "UTF-16BE");
+            } else if (enc == 3) {
+                int len = body.length - 1;
+                while (len > 0 && body[len] == 0) len--;
+                text = new String(body, 1, len, "UTF-8");
+            } else {
+                int len = body.length - 1;
+                while (len > 0 && body[len] == 0) len--;
+                text = new String(body, 1, len, "ISO-8859-1");
+            }
+            text = text.replace("\u0000", "").trim();
+            if (text.length() > 0) out.texts.put(frameId, text);
+        } catch (Throwable ignored) {}
     }
 
     /** 解析 PRIV 帧：owner\0 + GZIP(映射表文本)。 */

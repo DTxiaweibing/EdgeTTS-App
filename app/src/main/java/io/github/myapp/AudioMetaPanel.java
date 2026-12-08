@@ -94,6 +94,9 @@ public final class AudioMetaPanel {
         // 标题自动跟随导入文档名：只要有导入文档就自动填，省去手动输入。
         // 哪怕上一个也是导入、换了文档，打开面板也会自动带上新文档名。
         // 只有手敲的文本（查不到导入记录）才需要自己填——此时保留用户已填标题。
+        //
+        // 例外：标题是从音频标签读出来的（titleFromImport=false 且已有值）时
+        // 不覆盖，否则刚加载的 mp3 标题会被导入文档名冲掉。
         if (activity instanceof MainActivity) {
             final String imported = ((MainActivity) activity).currentImportedTitle();
             if (imported != null && imported.length() > 0) {
@@ -112,6 +115,7 @@ public final class AudioMetaPanel {
             } else if (meta.titleFromImport) {
                 // 文本不再对应任何导入文档（被手动改过 / 换成手敲文本）：
                 // 清掉之前自动带出的标题，回到自己填的状态
+                // 注意：从音频标签读来的标题（titleFromImport=false）不受影响
                 meta.title = "";
                 meta.titleFromImport = false;
                 setText(etTitle, "");

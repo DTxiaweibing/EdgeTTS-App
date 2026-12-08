@@ -6126,11 +6126,14 @@ public class MainActivity extends Activity {
 								etInput.getText().length(),
 								etInput.getText().toString());
 							if (mapText != null) {
-								// 1) 本地 .ttsmap（隐藏式）
-								boolean localOk = writeWordMapFile(fileAbs, mapText);
-								if (!localOk) {
-									log("WARN", "本地映射表写入失败（不影响内嵌标签）");
-								}
+								// 1) 本地 .ttsmap（隐藏式）—— 已停用，不再写伴生文件
+								//    映射表已经内嵌进 mp3 标签，单文件自包含就够了。
+								//    保留这一行是为了说明为什么跳过，不要随手恢复：
+								//    Download 目录里会因此凭空多出一堆点开头的隐藏文件。
+								// boolean localOk = writeWordMapFile(fileAbs, mapText);
+								// if (!localOk) {
+								//     log("WARN", "本地映射表写入失败（不影响内嵌标签）");
+								// }
 								// 2) 嵌入 mp3 本体（会改字节，必须在算 md5 之前）
 								//    this 在匿名 Runnable 里指向 Runnable，必须用 MainActivity.this
 								//

@@ -42,6 +42,8 @@ public final class AudioMeta {
     private static final String K_COPYRIGHT = "copyright";
     private static final String K_GENRE = "genre";
     private static final String K_YEAR = "year";
+    private static final String K_WRITE_SYLT = "write_sylt";
+    private static final String K_WRITE_PRIV = "write_priv";
 
     /** 专辑默认值：跟导出目录同名，看起来整齐。 */
     public static final String DEFAULT_ALBUM = "EdgeTTS";
@@ -61,6 +63,23 @@ public final class AudioMeta {
     public String genre = "";
     public String year = "";
 
+    /**
+     * 导出时是否写入 SYLT 标准同步歌词帧。
+     *
+     * 为什么给开关：SYLT 是给「华为音乐 / 系统播放器 / 车机」这类
+     * 只认标准帧的播放器用的，写进去能直接显示滚动歌词；
+     * 但也有人只想要一个干干净净的音频、不带任何歌词数据，所以允许关掉。
+     */
+    public boolean writeSylt = true;
+
+    /**
+     * 导出时是否写入 PRIV 私有歌词帧（本 App 的分词映射表）。
+     *
+     * 关掉的代价要说清楚：PRIV 是「单文件自包含」的基础，
+     * 关掉后这个 mp3 发给别人，本 App 只能靠同名 .ttsmap 或云端查回原文。
+     */
+    public boolean writePriv = true;
+
     // ======================= 读取 / 保存 =======================
 
     /** 从本地配置读出当前元信息（带默认值）。 */
@@ -77,6 +96,9 @@ public final class AudioMeta {
             m.copyright = sp.getString(K_COPYRIGHT, "");
             m.genre = sp.getString(K_GENRE, "");
             m.year = sp.getString(K_YEAR, "");
+            // 默认 true：老版本没有这两个键，行为要和以前一致（照写不误）
+            m.writeSylt = sp.getBoolean(K_WRITE_SYLT, true);
+            m.writePriv = sp.getBoolean(K_WRITE_PRIV, true);
         } catch (Throwable ignored) {}
         return m;
     }
@@ -95,6 +117,8 @@ public final class AudioMeta {
                 .putString(K_COPYRIGHT, nz(copyright))
                 .putString(K_GENRE, nz(genre))
                 .putString(K_YEAR, nz(year))
+                .putBoolean(K_WRITE_SYLT, writeSylt)
+                .putBoolean(K_WRITE_PRIV, writePriv)
                 .apply();
         } catch (Throwable ignored) {}
     }

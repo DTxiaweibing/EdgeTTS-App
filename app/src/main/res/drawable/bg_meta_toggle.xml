@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  歌曲信息里的「开 / 关」小框（写入SYLT、写入PRIV）。
+  外形和输入框一致，靠 state_selected 区分：
+    选中（是）→ 浅绿底 + 主题色描边，一眼看出这项会写进去
+    未选（否）→ 和普通输入框一样的灰底细边，靠文字「否」再确认一次
+  用 TextView + setSelected() 实现，不需要 CheckBox，行高和输入框对齐。
+-->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_selected="true">
+        <shape android:shape="rectangle">
+            <solid android:color="#E8F5E9" />
+            <corners android:radius="10dp" />
+            <stroke android:width="1.5dp" android:color="@color/accent" />
+        </shape>
+    </item>
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#F3F6F4" />
+            <corners android:radius="10dp" />
+            <stroke android:width="1dp" android:color="@color/divider" />
+        </shape>
+    </item>
+</selector>

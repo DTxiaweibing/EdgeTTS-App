@@ -54,4 +54,22 @@
         <item name="android:freezesText">false</item>
     </style>
 
+    <!-- 「写入SYLT / 写入PRIV」的是否开关：
+         外形照抄输入框，但不可输入，点一下在「是 / 否」之间切换。
+         用 state_selected 换底色，所以只能在代码里 setSelected()，不要写 android:selected。
+         android:text 先给「是」：默认都写，面板一打开就应该看到「是」。 -->
+    <style name="MetaToggle">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">34dp</item>
+        <item name="android:textSize">13sp</item>
+        <item name="android:textColor">@color/accent</item>
+        <item name="android:background">@drawable/bg_meta_toggle</item>
+        <item name="android:gravity">center</item>
+        <item name="android:paddingHorizontal">4dp</item>
+        <item name="android:singleLine">true</item>
+        <item name="android:text">是</item>
+        <item name="android:clickable">true</item>
+        <item name="android:focusable">true</item>
+    </style>
+
 </resources>

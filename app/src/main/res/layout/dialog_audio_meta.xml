@@ -25,12 +25,68 @@
             android:hint="留空则用文件名"
             android:inputType="text" />
 
-        <TextView style="@style/MetaLabel" android:text="艺术家" />
-        <EditText
-            android:id="@+id/etMetaArtist"
-            style="@style/MetaInput"
-            android:hint="例如：张三"
-            android:inputType="text" />
+        <!-- 艺术家 + 两个歌词写入开关：一行三列。
+             点「是 / 否」切换，导出 mp3 时决定要不要真的写这两帧：
+               · 写入SYLT：标准同步歌词帧，华为音乐/系统播放器认
+               · 写入PRIV：本 App 私有帧（分词映射表），关掉后文件不再自包含 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:baselineAligned="false">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1.25"
+                android:layout_marginEnd="6dp"
+                android:orientation="vertical">
+
+                <TextView style="@style/MetaLabel" android:text="艺术家" />
+                <EditText
+                    android:id="@+id/etMetaArtist"
+                    style="@style/MetaInput"
+                    android:hint="例如：张三"
+                    android:inputType="text" />
+            </LinearLayout>
+
+            <!-- 写入SYLT：标题 + 开关作为一体居中。
+                 两行都铺满整列（match_parent），所以左边缘严格重合；
+                 标题文字居中、开关文字也居中，视觉上就是一个居中的小整体，
+                 不会再出现「标题贴左、按钮居中」分成两截的样子。 -->
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:layout_marginEnd="6dp"
+                android:orientation="vertical">
+
+                <TextView
+                    style="@style/MetaLabel"
+                    android:gravity="center"
+                    android:text="写入SYLT" />
+                <TextView
+                    android:id="@+id/tvMetaWriteSylt"
+                    style="@style/MetaToggle" />
+            </LinearLayout>
+
+            <!-- 写入PRIV：同上，标题与开关一体居中 -->
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    style="@style/MetaLabel"
+                    android:gravity="center"
+                    android:text="写入PRIV" />
+                <TextView
+                    android:id="@+id/tvMetaWritePriv"
+                    style="@style/MetaToggle" />
+            </LinearLayout>
+
+        </LinearLayout>
 
         <TextView style="@style/MetaLabel" android:text="专辑" />
         <EditText

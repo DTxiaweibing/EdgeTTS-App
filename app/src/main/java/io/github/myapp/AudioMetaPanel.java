@@ -75,6 +75,8 @@ public final class AudioMetaPanel {
         final EditText etCopyright = (EditText) root.findViewById(R.id.etMetaCopyright);
         final EditText etGenre = (EditText) root.findViewById(R.id.etMetaGenre);
         final EditText etYear = (EditText) root.findViewById(R.id.etMetaYear);
+        final TextView tvWriteSylt = (TextView) root.findViewById(R.id.tvMetaWriteSylt);
+        final TextView tvWritePriv = (TextView) root.findViewById(R.id.tvMetaWritePriv);
         final TextView tvBgmName = (TextView) root.findViewById(R.id.tvBgmName);
         final TextView btnBgmPick = (TextView) root.findViewById(R.id.btnBgmPick);
         final SeekBar seekBgm = (SeekBar) root.findViewById(R.id.seekBgmVolume);
@@ -142,6 +144,15 @@ public final class AudioMetaPanel {
         }, meta, activity, onSaved);
         bind(etYear, new Saver() {
             @Override public void apply(String v) { meta.year = v; }
+        }, meta, activity, onSaved);
+
+        // ---- 艺术家右边的两个「写入歌词」开关 ----
+        // 和文本字段一样「改了就算」：点一下立刻落盘，导出时据此决定写不写。
+        bindToggle(tvWriteSylt, meta.writeSylt, new ToggleSaver() {
+            @Override public void apply(boolean on) { meta.writeSylt = on; }
+        }, meta, activity, onSaved);
+        bindToggle(tvWritePriv, meta.writePriv, new ToggleSaver() {
+            @Override public void apply(boolean on) { meta.writePriv = on; }
         }, meta, activity, onSaved);
 
         // ---- 背景音乐：选曲 ----
@@ -236,6 +247,61 @@ public final class AudioMetaPanel {
     /** 一个字段的赋值动作。 */
     private interface Saver {
         void apply(String value);
+    }
+
+    /** 一个开关的赋值动作。 */
+    private interface ToggleSaver {
+        void apply(boolean on);
+    }
+
+    /**
+     * 绑定「是 / 否」开关。
+     *
+     * 为什么不用 CheckBox：
+     *   这一行要和左边的「艺术家」输入框严格等高对齐，CheckBox 自带
+     *   最小触摸区和小方块，样式改半天也压不到 34dp。用 TextView 复用
+     *   输入框的外形（bg_meta_toggle），点一下就翻面，视觉最干净。
+     *
+     * 状态用 setSelected() 驱动：底色在 bg_meta_toggle 的
+     * state_selected 里换，文字同步成「是 / 否」，两者永远一致。
+     *
+     * 默认值由 AudioMeta.load() 给出，两个开关都是 true（写）：
+     * 没动过面板的老用户和老版本行为一致，一打开就是「是」。
+     */
+    private static void bindToggle(final TextView tv, boolean initial, final ToggleSaver saver,
+                                   final AudioMeta meta, final Activity activity,
+                                   final Runnable onSaved) {
+        if (tv == null) return;
+        // 记住当前状态；用 tag 而不是再读一次 meta，避免多处改同一字段时打架
+        tv.setTag(Boolean.valueOf(initial));
+        applyToggleLook(tv, initial);
+        tv.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                boolean next = !isToggleOn(tv);
+                tv.setTag(Boolean.valueOf(next));
+                applyToggleLook(tv, next);
+                try {
+                    saver.apply(next);
+                    meta.save(activity);
+                    if (onSaved != null) onSaved.run();
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    /** 把开关画成「是 / 否」—— 底色 + 文字一起换，不会出现底色和文字对不上。 */
+    private static void applyToggleLook(TextView tv, boolean on) {
+        if (tv == null) return;
+        tv.setText(on ? "是" : "否");
+        tv.setSelected(on);
+        tv.setTextColor(on
+            ? 0xFF2E7D32      // 开：主题深绿，和描边呼应
+            : 0xFF6B7772);    // 关：灰，弱化
+    }
+
+    private static boolean isToggleOn(TextView tv) {
+        Object o = tv == null ? null : tv.getTag();
+        return (o instanceof Boolean) && ((Boolean) o).booleanValue();
     }
 
     /**

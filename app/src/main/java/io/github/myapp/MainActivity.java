@@ -6134,16 +6134,14 @@ public class MainActivity extends Activity {
 								// 2) 嵌入 mp3 本体（会改字节，必须在算 md5 之前）
 								//    this 在匿名 Runnable 里指向 Runnable，必须用 MainActivity.this
 								//
-								//    同时写一帧标准 SYLT 同步歌词：PRIV 只有我们的 App 认，
-								//    华为音乐/系统播放器认 SYLT，加上它音频自己就带通用歌词了。
-								byte[] syltFrame = SyltLyrics.buildFrame(
-									etInput.getText().toString(), mergedWordBoundaries, mergedTotalDurationMs);
-								// 还要写一份 LRC 文本进 USLT：
-								// AIMP 等播放器只认 USLT+LRC，只写 SYLT 会「有文字但不滚动」
+								//    歌曲信息：标题留空就用文件名；两个歌词开关也都从这里生效
+								AudioMeta meta = AudioMeta.load(MainActivity.this);
+								//    SYLT：华为音乐/系统播放器认这帧；「写入SYLT」关掉时传 null 不写
+								byte[] syltFrame = meta.writeSylt ? SyltLyrics.buildFrame(
+									etInput.getText().toString(), mergedWordBoundaries, mergedTotalDurationMs) : null;
+								// 还要写一份 LRC 文本进 USLT：AIMP 等只认 USLT+LRC，只写 SYLT 不滚动
 								String lrcText = LrcLyrics.buildText(
 									etInput.getText().toString(), mergedWordBoundaries, mergedTotalDurationMs);
-								// 歌曲信息：标题留空就用文件名，其余按用户填的写
-								AudioMeta meta = AudioMeta.load(MainActivity.this);
 								if (meta.titleFromImport) {
 									// 标题是跟随导入文档自动带出的：
 									// 文档没换 → 保持；换文档 → 同步新名；
@@ -6162,17 +6160,15 @@ public class MainActivity extends Activity {
 								}
 								boolean embedOk = Mp3Tag.write(new File(fileAbs), mapText,
 									CoverUtil.readCover(MainActivity.this), CoverUtil.coverMime(),
-									syltFrame, lrcText, meta.toFrames());
+									syltFrame, lrcText, meta.toFrames(), meta.writePriv);
 								log("INFO", "歌曲信息：标题=" + meta.title
-									+ " 艺术家=" + meta.artist + " 专辑=" + meta.album);
-								if (syltFrame != null) {
-									log("INFO", "已写入 SYLT 歌词帧（" + syltFrame.length + " 字节）");
-								}
-								if (lrcText != null) {
-									log("INFO", "已写入 USLT/LRC 歌词（" + lrcText.length() + " 字符）");
-								}
+									+ " 艺术家=" + meta.artist + " 专辑=" + meta.album
+									+ " 写SYLT=" + meta.writeSylt + " 写PRIV=" + meta.writePriv);
+								if (syltFrame != null) log("INFO", "已写入 SYLT 歌词帧（" + syltFrame.length + " 字节）");
+								if (lrcText != null) log("INFO", "已写入 USLT/LRC 歌词（" + lrcText.length() + " 字符）");
 								log(embedOk ? "INFO" : "WARN",
-									(embedOk ? "已嵌入映射表到 mp3" : "嵌入 mp3 失败")
+									(embedOk ? "已嵌入标签到 mp3" : "嵌入 mp3 失败")
+									+ (meta.writePriv ? "" : "（按设置未含 PRIV 映射表）")
 									+ "：" + new File(fileAbs).getName());
 								// 3) 最后用「嵌入之后」的最终字节算 md5，上传云端
 								uploadWordMapToCloud(fileAbs, mapText);

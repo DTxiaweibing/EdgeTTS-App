@@ -239,7 +239,24 @@ public final class Mp3Tag {
      */
     public static boolean write(File mp3, String mapData, byte[] cover, String coverMime,
                                 byte[] syltFrame, String usltText, List<String[]> metaFrames) {
+        return write(mp3, mapData, cover, coverMime, syltFrame, usltText, metaFrames, true);
+    }
+
+    /**
+     * 同上，外加一个「要不要写 PRIV 映射表」的总开关。
+     *
+     * 关掉时 mapData 会被完全忽略：既不写 PRIV 帧，也不影响其它帧。
+     * 用于用户在歌曲信息面板里把「写入PRIV」设成否的情况——
+     * 他想要的是一个不带私有数据的干净文件，这时不能偷偷塞回去。
+     *
+     * @param writePriv false = 跳过 PRIV 帧（其余照写）
+     */
+    public static boolean write(File mp3, String mapData, byte[] cover, String coverMime,
+                                byte[] syltFrame, String usltText, List<String[]> metaFrames,
+                                boolean writePriv) {
         if (mp3 == null || !mp3.exists() || mp3.length() == 0) return false;
+        // 关掉 PRIV 就从这一层开始当它没有，后面所有判断都跟着走
+        if (!writePriv) mapData = null;
         if (isEmpty(mapData) && (cover == null || cover.length == 0)
             && (syltFrame == null || syltFrame.length == 0) && isEmpty(usltText)
             && (metaFrames == null || metaFrames.isEmpty())) return false;

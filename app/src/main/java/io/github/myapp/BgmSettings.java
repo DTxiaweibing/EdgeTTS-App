@@ -28,12 +28,25 @@ public final class BgmSettings {
     private static final String PREFS = "bgm_settings";
     private static final String K_PATH = "music_path";
     private static final String K_VOLUME = "volume";
+    private static final String K_DUCK = "duck_on";
+    private static final String K_DUCK_LEVEL = "duck_level";
 
     /** 默认音量（0-100）：30% 正好压在人声下面，不抢。 */
     public static final int DEFAULT_VOLUME = 30;
 
+    /** 闪避关闭时，背景音乐按原样混入，不做压减。 */
+    public static final int DUCK_OFF = 0;
+    /** 闪避档位：轻柔 / 标准 / 强力。 */
+    public static final int DUCK_SOFT = 1;
+    public static final int DUCK_NORMAL = 2;
+    public static final int DUCK_STRONG = 3;
+    /** 默认档位：标准，均衡自然，适合大多数配音场景。 */
+    public static final int DEFAULT_DUCK_LEVEL = DUCK_NORMAL;
+
     private static String cachedPath = null;
     private static int cachedVolume = -1;
+    private static Boolean cachedDuckOn = null;
+    private static int cachedDuckLevel = -1;
 
     // ======================= 读取 =======================
 
@@ -55,6 +68,36 @@ public final class BgmSettings {
         return v;
     }
 
+    /** 闪避开关是否打开。默认关：走普通混音，不做压减。 */
+    public static boolean isDuckOn(Context ctx) {
+        if (cachedDuckOn != null) return cachedDuckOn.booleanValue();
+        boolean on = prefs(ctx).getBoolean(K_DUCK, false);
+        cachedDuckOn = Boolean.valueOf(on);
+        return on;
+    }
+
+    /**
+     * 当前闪避档位（DUCK_OFF / DUCK_SOFT / DUCK_NORMAL / DUCK_STRONG）。
+     * 开关关着时返回 DUCK_OFF；档位值只存 1–3，读到非法值兜底为标准。
+     */
+    public static int getDuckLevel(Context ctx) {
+        if (!isDuckOn(ctx)) return DUCK_OFF;
+        if (cachedDuckLevel >= 0) return cachedDuckLevel;
+        int v = prefs(ctx).getInt(K_DUCK_LEVEL, DEFAULT_DUCK_LEVEL);
+        if (v < DUCK_SOFT || v > DUCK_STRONG) v = DEFAULT_DUCK_LEVEL;
+        cachedDuckLevel = v;
+        return v;
+    }
+
+    /** 档位默认值（即使开关没开，也记住上次选的档位，重新打开不必重选）。 */
+    public static int getDuckLevelPref(Context ctx) {
+        if (cachedDuckLevel >= 0) return cachedDuckLevel;
+        int v = prefs(ctx).getInt(K_DUCK_LEVEL, DEFAULT_DUCK_LEVEL);
+        if (v < DUCK_SOFT || v > DUCK_STRONG) v = DEFAULT_DUCK_LEVEL;
+        cachedDuckLevel = v;
+        return v;
+    }
+
     // ======================= 保存 =======================
 
     public static void setMusicPath(Context ctx, String path) {
@@ -67,6 +110,19 @@ public final class BgmSettings {
         if (volume > 100) volume = 100;
         cachedVolume = volume;
         prefs(ctx).edit().putInt(K_VOLUME, volume).apply();
+    }
+
+    /** 打开 / 关闭闪避。 */
+    public static void setDuckOn(Context ctx, boolean on) {
+        cachedDuckOn = Boolean.valueOf(on);
+        prefs(ctx).edit().putBoolean(K_DUCK, on).apply();
+    }
+
+    /** 记住闪避档位（1-3）。 */
+    public static void setDuckLevel(Context ctx, int level) {
+        if (level < DUCK_SOFT || level > DUCK_STRONG) level = DEFAULT_DUCK_LEVEL;
+        cachedDuckLevel = level;
+        prefs(ctx).edit().putInt(K_DUCK_LEVEL, level).apply();
     }
 
     // ======================= 工具 =======================

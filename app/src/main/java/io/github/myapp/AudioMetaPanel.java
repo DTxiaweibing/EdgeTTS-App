@@ -77,6 +77,11 @@ public final class AudioMetaPanel {
         final EditText etYear = (EditText) root.findViewById(R.id.etMetaYear);
         final TextView tvWriteSylt = (TextView) root.findViewById(R.id.tvMetaWriteSylt);
         final TextView tvWritePriv = (TextView) root.findViewById(R.id.tvMetaWritePriv);
+        final TextView tvMetaDuck = (TextView) root.findViewById(R.id.tvMetaDuck);
+        final View duckLevelRow = root.findViewById(R.id.duckLevelRow);
+        final TextView btnDuckSoft = (TextView) root.findViewById(R.id.btnDuckSoft);
+        final TextView btnDuckNormal = (TextView) root.findViewById(R.id.btnDuckNormal);
+        final TextView btnDuckStrong = (TextView) root.findViewById(R.id.btnDuckStrong);
         final TextView tvBgmName = (TextView) root.findViewById(R.id.tvBgmName);
         final TextView btnBgmPick = (TextView) root.findViewById(R.id.btnBgmPick);
         final SeekBar seekBgm = (SeekBar) root.findViewById(R.id.seekBgmVolume);
@@ -158,6 +163,33 @@ public final class AudioMetaPanel {
         bindToggle(tvWritePriv, meta.writePriv, new ToggleSaver() {
             @Override public void apply(boolean on) { meta.writePriv = on; }
         }, meta, activity, onSaved);
+
+        // ---- 闪避：开关在流派/年份同行；打开后展开三档按钮 ----
+        // 闪避是混音设置，存进 BgmSettings，不和歌曲信息混在一起。
+        if (tvMetaDuck != null && duckLevelRow != null) {
+            boolean duckOn = BgmSettings.isDuckOn(activity);
+            duckLevelRow.setVisibility(duckOn ? View.VISIBLE : View.GONE);
+            tvMetaDuck.setTag(Boolean.valueOf(duckOn));
+            applyToggleLook(tvMetaDuck, duckOn);
+            tvMetaDuck.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    boolean next = !isToggleOn(tvMetaDuck);
+                    tvMetaDuck.setTag(Boolean.valueOf(next));
+                    applyToggleLook(tvMetaDuck, next);
+                    duckLevelRow.setVisibility(next ? View.VISIBLE : View.GONE);
+                    BgmSettings.setDuckOn(activity, next);
+                    if (onSaved != null) onSaved.run();
+                }
+            });
+            bindDuckLevel(btnDuckSoft, BgmSettings.DUCK_SOFT,
+                    btnDuckSoft, btnDuckNormal, btnDuckStrong, activity, onSaved);
+            bindDuckLevel(btnDuckNormal, BgmSettings.DUCK_NORMAL,
+                    btnDuckSoft, btnDuckNormal, btnDuckStrong, activity, onSaved);
+            bindDuckLevel(btnDuckStrong, BgmSettings.DUCK_STRONG,
+                    btnDuckSoft, btnDuckNormal, btnDuckStrong, activity, onSaved);
+            refreshDuckLevels(BgmSettings.getDuckLevelPref(activity),
+                    btnDuckSoft, btnDuckNormal, btnDuckStrong);
+        }
 
         // ---- 背景音乐：选曲 ----
         bgmNameRef = new java.lang.ref.WeakReference<TextView>(tvBgmName);
@@ -306,6 +338,36 @@ public final class AudioMetaPanel {
     private static boolean isToggleOn(TextView tv) {
         Object o = tv == null ? null : tv.getTag();
         return (o instanceof Boolean) && ((Boolean) o).booleanValue();
+    }
+
+    /** 绑定一个闪避档位按钮：点击选中当前档并落盘，三档互斥高亮。 */
+    private static void bindDuckLevel(final TextView btn, final int level,
+                                      final TextView soft, final TextView normal,
+                                      final TextView strong, final Activity activity,
+                                      final Runnable onSaved) {
+        if (btn == null) return;
+        btn.setTag(Integer.valueOf(level));
+        btn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                BgmSettings.setDuckLevel(activity, level);
+                refreshDuckLevels(level, soft, normal, strong);
+                if (onSaved != null) onSaved.run();
+            }
+        });
+    }
+
+    /** 刷新三档高亮：文字不变，只切 selected 和文字色（复用开关样式）。 */
+    private static void refreshDuckLevels(int selectedLevel, TextView soft,
+                                          TextView normal, TextView strong) {
+        applyDuckLevelLook(soft, selectedLevel == BgmSettings.DUCK_SOFT);
+        applyDuckLevelLook(normal, selectedLevel == BgmSettings.DUCK_NORMAL);
+        applyDuckLevelLook(strong, selectedLevel == BgmSettings.DUCK_STRONG);
+    }
+
+    private static void applyDuckLevelLook(TextView tv, boolean selected) {
+        if (tv == null) return;
+        tv.setSelected(selected);
+        tv.setTextColor(selected ? 0xFF2E7D32 : 0xFF8A958F);
     }
 
     /**

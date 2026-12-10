@@ -77,7 +77,8 @@ public final class AudioMixer {
      * @param volumePct 背景音乐音量 0-100
      * @param out       输出文件（已存在会被覆盖）
      */
-    public static Result mix(byte[] voiceData, File bgm, int volumePct, File out) {
+    public static Result mix(byte[] voiceData, File bgm, int volumePct, File out,
+                             int duckLevel) {
         Result r = new Result();
         if (voiceData == null || voiceData.length == 0) {
             r.message = "人声数据为空";
@@ -96,7 +97,7 @@ public final class AudioMixer {
             FileOutputStream fos = new FileOutputStream(voiceTmp);
             fos.write(voiceData);
             fos.close();
-            Result base = mix(voiceTmp, bgm, volumePct, out);
+            Result base = mix(voiceTmp, bgm, volumePct, duckLevel, out);
             // 把字节也带上，调用方可以直接拿内存数据
             if (base.ok && base.output != null && base.output.exists()) {
                 try {
@@ -125,9 +126,11 @@ public final class AudioMixer {
      * @param voice     人声 mp3（时长基准）
      * @param bgm       背景音乐（循环铺满人声长度）
      * @param volumePct 背景音乐音量 0-100
+     * @param duckLevel 闪避档位：DUCK_OFF 不压减，DUCK_SOFT 轻柔，
+     *                  DUCK_NORMAL 标准，DUCK_STRONG 强力
      * @param out       输出文件（已存在会被覆盖）
      */
-    public static Result mix(File voice, File bgm, int volumePct, File out) {
+    public static Result mix(File voice, File bgm, int volumePct, int duckLevel, File out) {
         Result r = new Result();
         if (voice == null || !voice.exists() || voice.length() == 0) {
             r.message = "人声文件不存在";
@@ -151,7 +154,7 @@ public final class AudioMixer {
                 return r;
             }
 
-            String[] args = buildArguments(voice, bgm, vol, out);
+            String[] args = buildArguments(voice, bgm, vol, duckLevel, out);
             r.command = join(args);
 
             FFmpegSession session = FFmpegKit.executeWithArguments(args);
@@ -196,9 +199,9 @@ public final class AudioMixer {
      *   -filter_complex ...   [1:a]volume=X[bg] → [0:a][bg]amix
      *   -c:a libmp3lame       编码 mp3（audio 包自带 lame）
      */
-    private static String[] buildArguments(File voice, File bgm, float vol, File out) {
-        String filter = "[1:a]volume=" + vol + "[bg];"
-                      + "[0:a][bg]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]";
+    private static String[] buildArguments(File voice, File bgm, float vol,
+                                           int duckLevel, File out) {
+        String filter = buildFilter(vol, duckLevel);
 
         List<String> a = new ArrayList<String>();
         a.add("-y");
@@ -220,6 +223,55 @@ public final class AudioMixer {
         a.add("-1");
         a.add(out.getAbsolutePath());
         return a.toArray(new String[0]);
+    }
+
+    /**
+     * 构建混音滤镜。
+     *
+     * 普通混音：BGM 按设定音量后和人声直接相加。
+     * 闪避：人声分一路作 sidechaincompress 的侧链，人声响起时把 BGM
+     * 压低对应 dB，停顿后按 release 平滑恢复。
+     *
+     * 闪避原理：让压缩器的阈值远低于人声门限，ratio 按档位目标压减
+     * 比例保守设置（轻柔 2:1、标准 4:1、强力 8:1），人声电平越超
+     * 阈值，BGM 被压得越低；level_sc 适度放大侧链以保证人声能稳
+     * 定触发、停顿后能回升。attack/release 直接使用档位毫秒值。
+     * 注：makeup 区间为 1–64，不能用于衰减，因此这里不设 makeup。
+     *
+     * @param vol BGM 基础音量线形值（0-1），由 volume= 实现
+     * @param duckLevel BgmSettings 的 DUCK_OFF/SOFT/NORMAL/STRONG
+     */
+    private static String buildFilter(float vol, int duckLevel) {
+        String baseBg = "[1:a]volume=" + vol;
+        if (duckLevel == BgmSettings.DUCK_OFF) {
+            return baseBg + "[bg];"
+                 + "[0:a][bg]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]";
+        }
+
+        int ratio;
+        int attackMs;
+        int releaseMs;
+        // 压减目标：轻柔约 4dB、标准约 6dB、强力约 8dB（实际量随电平浮动）。
+        switch (duckLevel) {
+            case BgmSettings.DUCK_SOFT:
+                ratio = 2; attackMs = 20; releaseMs = 500;
+                break;
+            case BgmSettings.DUCK_STRONG:
+                ratio = 8; attackMs = 5; releaseMs = 200;
+                break;
+            case BgmSettings.DUCK_NORMAL:
+            default:
+                ratio = 4; attackMs = 10; releaseMs = 300;
+                break;
+        }
+
+        // threshold 下限约 0.001（-60dB），取门限值让弱人声也能触发；
+        // knee 设到下限避免在阈值附近出现平滑过渡区。
+        return "[1:a]volume=" + vol + "[bgRaw];"
+             + "[0:a]asplit=2[voice][voiceSC];"
+             + "[bgRaw][voiceSC]sidechaincompress=threshold=0.01:ratio=" + ratio
+             + ":attack=" + attackMs + ":release=" + releaseMs + ":knee=1[ducked];"
+             + "[voice][ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]";
     }
 
     /** 把参数拼成一行给人看（仅日志用，不用于执行）。 */

@@ -5980,6 +5980,7 @@ public class MainActivity extends Activity {
         diag.append("时间: ").append(new java.util.Date()).append("\n");
         try {
             final int vol = BgmSettings.getVolume(this);
+            final int duckLevel = BgmSettings.getDuckLevel(this);
             runOnUiThread(new Runnable() {
                 @Override public void run() { tvStatus.setText("正在混入背景音乐…"); }
             });
@@ -6003,15 +6004,23 @@ public class MainActivity extends Activity {
             log("INFO", "FFmpeg 自检：" + probe);
             diag.append("FFmpeg 自检: ").append(probe).append("\n");
 
-            File bgm = new File(BgmSettings.getMusicPath(this));
-            String bgmLine = "背景音乐文件: " + bgm.getAbsolutePath()
-                + " (存在=" + bgm.exists() + ", 大小=" + (bgm.length() / 1024) + " KB)"
-                + " 音量=" + vol + "%";
-            log("INFO", bgmLine);
-            diag.append(bgmLine).append("\n");
-            diag.append("人声字节数: ").append(voiceData.length).append("\n");
-            AudioMixer.Result r = AudioMixer.mix(voiceData, bgm, vol, mixedTmp);
-            log("INFO", "混音参数：ffmpeg " + r.command);
+			File bgm = new File(BgmSettings.getMusicPath(this));
+			String bgmLine = "背景音乐文件: " + bgm.getAbsolutePath()
+				+ " (存在=" + bgm.exists() + ", 大小=" + (bgm.length() / 1024) + " KB)"
+				+ " 音量=" + vol + "%";
+			log("INFO", bgmLine);
+			diag.append(bgmLine).append("\n");
+			diag.append("人声字节数: ").append(voiceData.length).append("\n");
+
+// ↓↓↓ 新增：混音输出目标文件 ↓↓↓
+			File out = new File(getCacheDir(),
+								"mixed_" + System.currentTimeMillis() + ".mp3");
+			if (out.exists()) out.delete();
+
+// ↓↓↓ 注意参数顺序：vol, out, duckLevel ↓↓↓
+			AudioMixer.Result r = AudioMixer.mix(voiceData, bgm, vol, out, duckLevel);
+
+			log("INFO", "混音参数：ffmpeg " + r.command);
             log(r.ok ? "INFO" : "WARN", "混音结果：" + r.message);
             diag.append("参数: ffmpeg ").append(r.command).append("\n");
             diag.append("结果: ").append(r.message).append("\n");

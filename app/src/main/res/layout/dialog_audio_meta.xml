@@ -109,7 +109,10 @@
             android:hint="例如：刘慈欣 / 某某出版社"
             android:inputType="text" />
 
-        <!-- 流派 + 年份：同一行左右并排，省一行的垂直空间 -->
+        <!-- 流派 + 年份 + 闪避：同一行三列。
+             权重比例和上面的「艺术家 + 写入SYLT + 写入PRIV」完全一致：
+             一个长列（1.25，对齐艺术家输入框）+ 两个短列（各 1，对齐两个开关），
+             视觉上整块上下对齐，宽度统一。 -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -118,7 +121,7 @@
             <LinearLayout
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:layout_weight="1"
+                android:layout_weight="1.25"
                 android:layout_marginEnd="6dp"
                 android:orientation="vertical">
 
@@ -134,6 +137,7 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
+                android:layout_marginEnd="6dp"
                 android:orientation="vertical">
 
                 <TextView style="@style/MetaLabel" android:text="年份" />
@@ -145,6 +149,57 @@
                     android:maxLength="4" />
             </LinearLayout>
 
+            <!-- 闪避：和写入SYLT/写入PRIV 一样是开关。
+                 打开后显示下方 duckLevelRow 那一行档位按钮。 -->
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    style="@style/MetaLabel"
+                    android:gravity="center"
+                    android:text="闪避" />
+                <TextView
+                    android:id="@+id/tvMetaDuck"
+                    style="@style/MetaToggle" />
+            </LinearLayout>
+
+        </LinearLayout>
+
+        <!-- 闪避档位行：闪避开关打开时显示（默认隐藏）。
+             三个预设：轻柔 4dB / 标准 6dB / 强力 8dB -->
+        <LinearLayout
+            android:id="@+id/duckLevelRow"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:orientation="horizontal"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/btnDuckSoft"
+                style="@style/MetaToggle"
+                android:layout_width="0dp"
+                android:layout_weight="1"
+                android:layout_marginEnd="6dp"
+                android:text="轻柔" />
+
+            <TextView
+                android:id="@+id/btnDuckNormal"
+                style="@style/MetaToggle"
+                android:layout_width="0dp"
+                android:layout_weight="1"
+                android:layout_marginEnd="6dp"
+                android:text="标准" />
+
+            <TextView
+                android:id="@+id/btnDuckStrong"
+                style="@style/MetaToggle"
+                android:layout_width="0dp"
+                android:layout_weight="1"
+                android:text="强力" />
         </LinearLayout>
 
         <!-- ========== 背景音乐 ========== -->

@@ -50,23 +50,30 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="horizontal"
-            android:gravity="center_vertical">
-            <!-- 三横按钮：点开「歌曲信息」编辑面板（改动即时保存） -->
+            android:baselineAligned="true">
+            <!-- 三横按钮：点开「歌曲信息」编辑面板（改动即时保存）
+			方案C：不再照搬 26dp 定高方块，改为 wrap_content + 等量内衬，
+			可见框高度跟着字形(sp)走，与「朗读文本」同基线、同口径。 -->
             <TextView
                 android:id="@+id/btnAudioMeta"
-                android:layout_width="26dp"
-                android:layout_height="26dp"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
                 android:layout_marginEnd="6dp"
+                android:paddingHorizontal="5dp"
+                android:paddingVertical="3dp"
                 android:background="@drawable/bg_cover_hint"
                 android:gravity="center"
+                android:includeFontPadding="false"
                 android:text="☰"
-                android:textSize="13sp"
+                android:textSize="12sp"
                 android:textColor="@color/textMain"
                 android:contentDescription="歌曲信息" />
             <TextView
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
+                android:paddingVertical="3dp"
+                android:includeFontPadding="false"
                 android:text="朗读文本"
                 android:textSize="12sp"
                 android:textColor="@color/textSub" />
@@ -74,6 +81,8 @@
                 android:id="@+id/tvCount"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:paddingVertical="3dp"
+                android:includeFontPadding="false"
                 android:text="0 字"
                 android:textSize="11sp"
                 android:textColor="@color/textSub" />
@@ -133,8 +142,8 @@
                 android:padding="2dp" />
 
             <!-- 圆形封面转盘：
-                 无封面时 → 圆形实底 + 「插入封面」四字两行
-                 有封面时 → 圆形透明底 + 封面图，播放中匀速旋转 -->
+			无封面时 → 圆形实底 + 「插入封面」四字两行
+			有封面时 → 圆形透明底 + 封面图，播放中匀速旋转 -->
             <FrameLayout
                 android:id="@+id/coverBox"
                 android:layout_width="56dp"
@@ -158,7 +167,8 @@
                     android:text="插入\n封面"
                     android:textSize="10sp"
                     android:textColor="@color/btnNormalText"
-                    android:lineSpacingExtra="0dp" />
+                    android:lineSpacingExtra="0dp"
+                    android:includeFontPadding="false" />
             </FrameLayout>
         </LinearLayout>
 
@@ -180,6 +190,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:includeFontPadding="false"
                 android:text="语速"
                 android:textSize="12sp"
                 android:textColor="@color/textSub" />
@@ -198,6 +209,7 @@
                 android:layout_height="wrap_content"
                 android:minWidth="38dp"
                 android:gravity="center"
+                android:includeFontPadding="false"
                 android:text="+0%"
                 android:textSize="12sp" />
         </LinearLayout>
@@ -212,6 +224,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:includeFontPadding="false"
                 android:text="音量"
                 android:textSize="12sp"
                 android:textColor="@color/textSub" />
@@ -230,6 +243,7 @@
                 android:layout_height="wrap_content"
                 android:minWidth="42dp"
                 android:gravity="center"
+                android:includeFontPadding="false"
                 android:text="+30%"
                 android:textSize="12sp" />
         </LinearLayout>
@@ -330,6 +344,7 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
+                android:includeFontPadding="false"
                 android:text="就绪"
                 android:textSize="12sp"
                 android:maxLines="1"
@@ -354,6 +369,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="8dp"
+                android:includeFontPadding="false"
                 android:text="0:00"
                 android:textSize="12sp"
                 android:textColor="@color/textSub"

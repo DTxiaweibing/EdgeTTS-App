@@ -29,8 +29,10 @@ import java.util.zip.GZIPOutputStream;
  *            能直接识别它来显示歌词，这就是它的价值：不依赖我们的 App。
  *
  * 文件结构：
- *   [ID3 头 10 字节][PRIV 帧][APIC 帧][原始音频帧 0xFF 0xFB ...]
- *   音频数据一个字节都不动，MediaPlayer 自动跳过标签，播放不受影响。
+ *   [ID3 头 10 字节][APIC 帧（封面）][文本帧][PRIV 帧][SYLT 帧][USLT 帧][原始音频帧 0xFF 0xFB ...]
+ *   封面故意放最前：列表页只读文件前 64K 就能拿到封面，
+ *   不用把后面的映射表/歌词一起下载。音频数据一个字节都不动，
+ *   MediaPlayer 自动跳过标签，播放不受影响。
  *
  * 重要约定：
  *   - 写入前会先剥离已有的 ID3v2 标签，避免叠加成「双层 ID3」。
@@ -391,6 +393,26 @@ public final class Mp3Tag {
                                    List<String[]> metaFrames) throws IOException {
         ByteArrayOutputStream frames = new ByteArrayOutputStream();
 
+        // --- APIC 帧：封面放最前面 ---
+        // 为什么放最前：列表页只读文件前 64K 就能拿到封面。
+        // 封面只有 30KB 左右，放开头则 10 + 10 + 30K 就能读全；
+        // 放到最后（原顺序）前面还有 PRIV/SYLT/USLT，长文本能到 400KB+，
+        // 64K 根本够不着。ID3 规范不要求帧顺序，播放器照常识别。
+        if (cover != null && cover.length > 0) {
+            String mime = (coverMime == null || coverMime.isEmpty()) ? "image/jpeg" : coverMime;
+            ByteArrayOutputStream body = new ByteArrayOutputStream();
+            body.write(0);                                   // 编码：ISO-8859-1
+            body.write(mime.getBytes("ISO-8859-1"));         // MIME
+            body.write(0);
+            body.write(3);                                   // 图片类型：正面封面
+            body.write("Cover".getBytes("ISO-8859-1"));      // 描述
+            body.write(0);
+            body.write(cover);                               // 图片数据
+            byte[] b = body.toByteArray();
+            frames.write(frameHeader("APIC", b.length));
+            frames.write(b);
+        }
+
         // --- 文本帧：歌名 / 艺术家 / 专辑等 ---
         // 用 UTF-16 带 BOM（编码标识 1）：ID3v2.3 规范里中文唯一稳妥的写法
         if (metaFrames != null) {
@@ -437,22 +459,6 @@ public final class Mp3Tag {
             body.write(usltText.getBytes("UTF-8"));          // 歌词正文（LRC）
             byte[] b = body.toByteArray();
             frames.write(frameHeader("USLT", b.length));
-            frames.write(b);
-        }
-
-        // --- APIC 帧：封面 ---
-        if (cover != null && cover.length > 0) {
-            String mime = (coverMime == null || coverMime.isEmpty()) ? "image/jpeg" : coverMime;
-            ByteArrayOutputStream body = new ByteArrayOutputStream();
-            body.write(0);                                   // 编码：ISO-8859-1
-            body.write(mime.getBytes("ISO-8859-1"));         // MIME
-            body.write(0);
-            body.write(3);                                   // 图片类型：正面封面
-            body.write("Cover".getBytes("ISO-8859-1"));      // 描述
-            body.write(0);
-            body.write(cover);                               // 图片数据
-            byte[] b = body.toByteArray();
-            frames.write(frameHeader("APIC", b.length));
             frames.write(b);
         }
 

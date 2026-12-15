@@ -15,4 +15,16 @@
     <color name="btnNormal">#E8EDE9</color>
     <color name="btnNormalText">#1F2421</color>
 
+    <!-- ===== 对象存储页面（沿用原 R2App 的 Material3 配色）===== -->
+    <color name="r2_primary">#65558F</color>
+    <color name="r2_on_primary">#FFFFFF</color>
+    <color name="r2_background">#FDF7FF</color>
+    <color name="r2_surface_container">#F2ECF4</color>
+    <color name="r2_on_surface">#1D1B20</color>
+    <color name="r2_on_surface_variant">#49454E</color>
+    <color name="r2_error">#BA1A1A</color>
+    <color name="r2_fab">#6750A4</color>
+    <color name="r2_folder_orange">#FFA000</color>
+    <color name="r2_file">#1D1B20</color>
+
 </resources>

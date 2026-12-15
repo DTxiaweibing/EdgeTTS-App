@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 抽屉式菜单：左侧贴边滑出，右侧圆角 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="wrap_content"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:background="@drawable/bg_drawer"
+    android:paddingTop="24dp"
+    android:paddingBottom="16dp"
+    android:elevation="12dp">
+
+    <TextView
+        android:id="@+id/tvDrawerTitle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingStart="20dp"
+        android:paddingEnd="20dp"
+        android:paddingBottom="8dp"
+        android:text="菜单"
+        android:textSize="16sp"
+        android:textStyle="bold"
+        android:textColor="@color/textMain" />
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="@color/divider" />
+
+    <TextView
+        android:id="@+id/tvDrawerSettings"
+        android:layout_width="match_parent"
+        android:layout_height="52dp"
+        android:paddingStart="20dp"
+        android:paddingEnd="20dp"
+        android:gravity="center_vertical"
+        android:text="歌曲信息"
+        android:textSize="15sp"
+        android:textColor="@color/textMain"
+        android:background="@drawable/bg_dialog_item" />
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="@color/divider" />
+
+    <TextView
+        android:id="@+id/tvDrawerStorage"
+        android:layout_width="match_parent"
+        android:layout_height="52dp"
+        android:paddingStart="20dp"
+        android:paddingEnd="20dp"
+        android:gravity="center_vertical"
+        android:text="对象存储"
+        android:textSize="15sp"
+        android:textColor="@color/textMain"
+        android:background="@drawable/bg_dialog_item" />
+
+</LinearLayout>

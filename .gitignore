@@ -31,3 +31,6 @@ signing.properties
 # 打包产物：体积大且可重新生成
 app/release/
 *.apk
+
+# 原始 R2App 参考工程：仅本地保留，不入库
+R2App/

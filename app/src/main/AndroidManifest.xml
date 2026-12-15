@@ -34,6 +34,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- 对象存储浏览器：独立整页，沿用原 R2App 的样式 -->
+        <activity
+            android:name=".r2.R2StorageActivity"
+            android:exported="false"
+            android:label="对象存储" />
     </application>
 
 </manifest>

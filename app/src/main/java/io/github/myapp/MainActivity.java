@@ -3665,33 +3665,25 @@ public class MainActivity extends Activity {
         tvTime        = (TextView) findViewById(R.id.tvTime);
     }
 
-    /**
-     * 「朗读文本」左侧的三横按钮 —— 点开歌曲信息面板。
-     * 面板里改一个字就自动存盘，导出 mp3 时由 Mp3Tag 写进文本帧。
-     */
+    /** 「朗读文本」左侧的三横按钮 —— 弹出菜单：歌曲信息 / 对象存储。 */
     private void setupAudioMetaButton() {
         try {
             View btn = findViewById(R.id.btnAudioMeta);
             if (btn == null) return;
             btn.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
-                    AudioMetaPanel.show(MainActivity.this,
-                        new Runnable() {
-                            @Override public void run() {
-                                // 面板每存一次都回调，只在状态栏给个轻提示，不弹 Toast 打扰
-                                if (tvStatus != null) tvStatus.setText("已保存");
-                            }
-                        },
-                        new AudioMetaPanel.VolumeListener() {
-                            @Override public void onVolumeChanged(int percent) {
-                                // 音量只影响下次导出时的混音比例，面板已写盘，这里无需额外动作
-                                log("INFO", "背景音乐音量设为 " + percent + "%");
-                            }
-                        });
+                    SettingsMenu.show(MainActivity.this, new SettingsMenu.Sink() {
+                        @Override public void setStatus(String text) {
+                            if (tvStatus != null) tvStatus.setText(text);
+                        }
+                        @Override public void log(String level, String message) {
+                            MainActivity.this.log(level, message);
+                        }
+                    });
                 }
             });
         } catch (Throwable t) {
-            log("WARN", "初始化歌曲信息按钮失败: " + t.getMessage());
+            log("WARN", "初始化菜单按钮失败: " + t.getMessage());
         }
     }
 
@@ -6509,3 +6501,4 @@ public class MainActivity extends Activity {
 			.show();
     }
 }
+

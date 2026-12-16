@@ -102,6 +102,106 @@ final class Id3CoverParser {
         return null;
     }
 
+    /**
+     * 从 ID3v2 标签字节中读取 TLEN（时长，毫秒）。
+     *
+     * <p>只认 TLEN 文本帧：编码 0（ISO-8859-1）直接按数字解析，
+     * 编码 1/2/3 也做解码，以防外部工具用别的编码改写。
+     * 标签里没有 TLEN 或前缀不含该帧时返回 -1。
+     *
+     * @param tag 从文件偏移 0 开始的 ID3v2 标签字节（可以是前缀）
+     * @return 时长毫秒数；没有时返回 -1
+     */
+    static long extractDurationMs(byte[] tag) {
+        if (tag == null || tag.length < 10) {
+            return -1;
+        }
+        if (tag[0] != 'I' || tag[1] != 'D' || tag[2] != '3') {
+            return -1;
+        }
+        int version = tag[3] & 0xff;
+        int flags = tag[5] & 0xff;
+        int tagSize = synchsafe(tag, 6);
+        int end = Math.min(tag.length, 10 + tagSize);
+        int pos = 10;
+        if (version >= 3 && (flags & 0x40) != 0) {
+            int extSize = version == 4 ? synchsafe(tag, pos) : bigEndian32(tag, pos);
+            if (extSize < 0) {
+                return -1;
+            }
+            pos += version == 4 ? extSize : 4 + extSize;
+        }
+        if (version == 2) {
+            return -1;   // v2.2 没有 TLEN
+        }
+        while (pos + 10 <= end) {
+            String id = ascii(tag, pos, 4);
+            int size = version == 4 ? synchsafe(tag, pos + 4) : bigEndian32(tag, pos + 4);
+            int frameStart = pos + 10;
+            int frameEnd = frameStart + size;
+            if (id.trim().isEmpty() || size <= 0 || frameEnd > end) {
+                break;
+            }
+            if ("TLEN".equals(id)) {
+                long ms = parseTlen(tag, frameStart, frameEnd);
+                if (ms > 0) {
+                    return ms;
+                }
+            }
+            pos = frameEnd;
+        }
+        return -1;
+    }
+
+    /** 解析 TLEN 帧体：编码标识 + 数字文本；解析失败返回 -1。 */
+    private static long parseTlen(byte[] data, int start, int end) {
+        if (start >= end) {
+            return -1;
+        }
+        int enc = data[start] & 0xff;
+        String text;
+        if (enc == 1 || enc == 2) {
+            int p = start + 1;
+            boolean le = true;
+            if (p + 2 <= end && (data[p] & 0xff) == 0xFF && (data[p + 1] & 0xff) == 0xFE) {
+                p += 2;
+            } else if (p + 2 <= end && (data[p] & 0xff) == 0xFE && (data[p + 1] & 0xff) == 0xFF) {
+                p += 2;
+                le = false;
+            } else if (enc == 2) {
+                le = false;
+            }
+            text = decodeUtf16(data, p, end, le);
+        } else if (enc == 3) {
+            text = new String(data, start + 1, end - start - 1, java.nio.charset.StandardCharsets.UTF_8);
+        } else {
+            text = ascii(data, start + 1, end - start - 1);
+        }
+        text = text.replace("\u0000", "").trim();
+        if (text.isEmpty()) {
+            return -1;
+        }
+        try {
+            return Long.parseLong(text);
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    /** 解码一段 UTF-16 字节（可能含结尾的 0 终止符）。 */
+    private static String decodeUtf16(byte[] data, int start, int end, boolean le) {
+        int len = end - start;
+        while (len >= 2 && data[start + len - 1] == 0 && data[start + len - 2] == 0) {
+            len -= 2;
+        }
+        if (len <= 0) {
+            return "";
+        }
+        return new String(data, start, len,
+                le ? java.nio.charset.StandardCharsets.UTF_16LE
+                   : java.nio.charset.StandardCharsets.UTF_16BE);
+    }
+
     /** 解析 APIC/PIC 帧体：编码、MIME（或格式）、类型、描述，之后是图片数据。 */
     private static byte[] parseFrame(byte[] data, int start, int end, boolean isV22) {
         int pos = start;

@@ -422,10 +422,17 @@ public final class Mp3Tag {
                 String val = mf[1];
                 if (id == null || id.length() != 4 || val == null || val.isEmpty()) continue;
                 ByteArrayOutputStream body = new ByteArrayOutputStream();
-                body.write(1);                                    // 编码：UTF-16 带 BOM
-                body.write(0xFF);
-                body.write(0xFE);                                 // 小端 BOM
-                body.write(val.getBytes("UTF-16LE"));
+                // TLEN 是纯数字时长（毫秒），外部工具/播放器常按 ASCII 直接解析；
+                // 用编码 0（ISO-8859-1）写，避免 UTF-16 带 BOM 让它们读不出数字。
+                if ("TLEN".equals(id)) {
+                    body.write(0);                                // 编码：ISO-8859-1
+                    body.write(val.getBytes("ISO-8859-1"));
+                } else {
+                    body.write(1);                                // 编码：UTF-16 带 BOM
+                    body.write(0xFF);
+                    body.write(0xFE);                             // 小端 BOM
+                    body.write(val.getBytes("UTF-16LE"));
+                }
                 byte[] b = body.toByteArray();
                 frames.write(frameHeader(id, b.length));
                 frames.write(b);

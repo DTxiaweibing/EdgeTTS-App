@@ -6167,7 +6167,7 @@ public class MainActivity extends Activity {
 								}
 								boolean embedOk = Mp3Tag.write(new File(fileAbs), mapText,
 									CoverUtil.readCover(MainActivity.this), CoverUtil.coverMime(),
-									syltFrame, lrcText, meta.toFrames(), meta.writePriv);
+									syltFrame, lrcText, meta.toFrames(mergedTotalDurationMs), meta.writePriv);
 								log("INFO", "歌曲信息：标题=" + meta.title
 									+ " 艺术家=" + meta.artist + " 专辑=" + meta.album
 									+ " 写SYLT=" + meta.writeSylt + " 写PRIV=" + meta.writePriv);

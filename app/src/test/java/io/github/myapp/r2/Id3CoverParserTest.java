@@ -68,6 +68,41 @@ public class Id3CoverParserTest {
         assertNull(Id3CoverParser.extractCover(tag));
     }
 
+    @Test
+    public void extractsTlenDurationFromId3v23() {
+        // TLEN 用编码 0（ISO-8859-1）写数字
+        byte[] payload = join(new byte[]{0}, "125000".getBytes(StandardCharsets.ISO_8859_1));
+        byte[] tag = wrapId3(3, buildFrame("TLEN", payload, 10));
+
+        assertEquals(125000L, Id3CoverParser.extractDurationMs(tag));
+    }
+
+    @Test
+    public void extractsTlenDurationFromUtf16() {
+        // 编码 1：UTF-16LE + BOM
+        ByteArrayOutputStream p = new ByteArrayOutputStream();
+        p.write(1);
+        p.write(0xFF);
+        p.write(0xFE);
+        p.writeBytes("90000".getBytes(StandardCharsets.UTF_16LE));
+        byte[] tag = wrapId3(3, buildFrame("TLEN", p.toByteArray(), 10));
+
+        assertEquals(90000L, Id3CoverParser.extractDurationMs(tag));
+    }
+
+    @Test
+    public void returnsMinusOneWhenNoTlen() {
+        byte[] tag = id3v23WithFrame("TIT2", "title".getBytes(StandardCharsets.UTF_8));
+
+        assertEquals(-1L, Id3CoverParser.extractDurationMs(tag));
+    }
+
+    @Test
+    public void returnsMinusOneForNonId3DataInDuration() {
+        assertEquals(-1L, Id3CoverParser.extractDurationMs(
+                "not an id3 file".getBytes(StandardCharsets.UTF_8)));
+    }
+
     private static byte[] id3v23WithApic(byte[] image) {
         return wrapId3(3, buildApic(image));
     }

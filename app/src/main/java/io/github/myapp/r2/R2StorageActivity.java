@@ -37,6 +37,7 @@ public class R2StorageActivity extends Activity implements R2Browser.BrowserList
 
     private R2Browser browser;
     private R2CoverLoader coverLoader;
+    private R2DurationLoader durationLoader;
     private R2Location location = R2Location.root();
 
     private TextView tvTitle;
@@ -114,6 +115,7 @@ public class R2StorageActivity extends Activity implements R2Browser.BrowserList
                     public void run() {
                         new R2CredentialStore(R2StorageActivity.this).save(credentials);
                         coverLoader = new R2CoverLoader(R2StorageActivity.this, browser.getClient());
+                        durationLoader = new R2DurationLoader(browser.getClient());
                         location = R2Location.root();
                         log("INFO", "对象存储已连接：" + credentials.getEndpoint());
                         browser.loadRoot();
@@ -140,6 +142,7 @@ public class R2StorageActivity extends Activity implements R2Browser.BrowserList
                 new R2CredentialStore(R2StorageActivity.this).save(credentials);
                 browser.setClient(new R2Client(credentials));
                 coverLoader = new R2CoverLoader(R2StorageActivity.this, browser.getClient());
+                durationLoader = new R2DurationLoader(browser.getClient());
                 location = R2Location.root();
                 log("INFO", "对象存储已连接：" + credentials.getEndpoint());
                 showLoading(false);
@@ -384,7 +387,7 @@ public class R2StorageActivity extends Activity implements R2Browser.BrowserList
         name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
         textColumn.addView(name);
 
-        TextView subtitle = new TextView(this);
+        final TextView subtitle = new TextView(this);
         subtitle.setText(subtitleOf(item));
         subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         subtitle.setTextColor(uiColor(R.color.r2_on_surface_variant));
@@ -414,8 +417,48 @@ public class R2StorageActivity extends Activity implements R2Browser.BrowserList
 
         if (item.getKind() == R2Item.Kind.FILE && R2CoverLoader.isMp3(item.getName())) {
             loadCoverFor(item, icon);
+            loadDurationFor(item, subtitle);
         }
         return row;
+    }
+
+    /** 读取 MP3 的 ID3 TLEN 时长并显示在副标题里（体积 · 时长）。 */
+    private void loadDurationFor(final R2Item item, final TextView subtitle) {
+        if (durationLoader == null) {
+            return;
+        }
+        final String bucket = location.getBucket();
+        final String objectKey = item.getKey();
+        Long cached = durationLoader.getCached(bucket, objectKey);
+        if (cached != null) {
+            subtitle.setText(subtitleWithDuration(item, cached));
+            return;
+        }
+        durationLoader.load(bucket, objectKey, new R2DurationLoader.Callback() {
+            @Override
+            public void onDuration(long durationMs) {
+                if (durationMs > 0) {
+                    subtitle.setText(subtitleWithDuration(item, durationMs));
+                }
+            }
+        });
+    }
+
+    /** 副标题带上时长：文件 1.2 MB · 03:25；没有时长时保持原样。 */
+    private static String subtitleWithDuration(R2Item item, long durationMs) {
+        return subtitleOf(item) + " · " + formatDuration(durationMs);
+    }
+
+    /** 把毫秒格式化成 mm:ss 或 h:mm:ss。 */
+    private static String formatDuration(long ms) {
+        long totalSec = Math.max(0L, ms / 1000L);
+        long hours = totalSec / 3600L;
+        long minutes = (totalSec % 3600L) / 60L;
+        long seconds = totalSec % 60L;
+        if (hours > 0) {
+            return String.format(java.util.Locale.US, "%d:%02d:%02d", hours, minutes, seconds);
+        }
+        return String.format(java.util.Locale.US, "%02d:%02d", minutes, seconds);
     }
 
     /** MP3 显示内嵌封面；没有封面退回文件图标。 */

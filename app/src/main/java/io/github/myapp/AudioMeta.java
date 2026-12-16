@@ -145,8 +145,11 @@ public final class AudioMeta {
     /**
      * 把字段收集成「帧 ID + 文本」的列表，交给 Mp3Tag 写。
      * 顺序固定，方便排查；空字段直接跳过。
+     *
+     * @param durationMs 整首音频的时长（毫秒）；>0 时额外写一帧 TLEN（ID3 标准时长帧），
+     *                   外部播放器/文件管理器读标签就能知道时长，不必解码整个文件
      */
-    public java.util.List<String[]> toFrames() {
+    public java.util.List<String[]> toFrames(long durationMs) {
         java.util.List<String[]> out = new java.util.ArrayList<String[]>();
         add(out, "TIT2", title);
         add(out, "TPE1", artist);
@@ -155,6 +158,11 @@ public final class AudioMeta {
         add(out, "TCOP", copyright);
         add(out, "TCON", genre);
         add(out, "TYER", year);
+        // TLEN：ID3v2.3 标准帧，内容为时长毫秒数（十进制文本）。
+        // 用 ASCII 写（不是中文），避免外部工具解析数字时遇到编码问题。
+        if (durationMs > 0) {
+            out.add(new String[]{"TLEN", String.valueOf(durationMs)});
+        }
         return out;
     }
 

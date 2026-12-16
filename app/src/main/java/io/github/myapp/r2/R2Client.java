@@ -375,6 +375,31 @@ public final class R2Client {
         return Id3CoverParser.extractCover(tag);
     }
 
+    /**
+     * 读取 MP3 文件在 ID3 标签里写的总时长（TLEN 帧，毫秒）。
+     *
+     * <p>与封面一样只读文件开头的前缀：导出时 APIC 在最前，TLEN 随文本帧紧跟
+     * 在封面之后，64KB 足以覆盖。前缀里找不到 TLEN 时返回 -1。
+     *
+     * @param bucket    桶名
+     * @param objectKey 对象键
+     * @return 时长毫秒数；没有 TLEN 或不是 MP3 时返回 -1
+     * @throws R2Exception 网络失败或服务端拒绝
+     */
+    public long fetchId3Duration(String bucket, String objectKey) {
+        byte[] prefix = readRange(bucket, objectKey, 0, COVER_PREFIX_BYTES - 1);
+        long ms = Id3CoverParser.extractDurationMs(prefix);
+        if (ms > 0) {
+            return ms;
+        }
+        int tagTotal = Id3CoverParser.tagTotalLength(prefix);
+        if (tagTotal <= 0 || tagTotal > MAX_TAG_BYTES || tagTotal <= prefix.length) {
+            return -1;
+        }
+        byte[] tag = readRange(bucket, objectKey, 0, tagTotal - 1);
+        return Id3CoverParser.extractDurationMs(tag);
+    }
+
     /** 用 Range 请求读取对象的一段字节（闭区间）。 */
     private byte[] readRange(String bucket, String objectKey, long start, long endInclusive) {
         HttpURLConnection conn = null;

@@ -433,7 +433,6 @@ public class MainActivity extends Activity {
 
     private void startCursorFollow() {
         setInputEditable(false);   // 播放期间禁止编辑文本框
-        setVolumeEditable(false);  // 播放期间禁止拖动音量
         uiHandler.removeCallbacks(cursorUpdateRunnable);
         coverTickLog = 0;          // 每次开播重新计数，用于记录开局前 12 个 tick
         uiHandler.post(cursorUpdateRunnable);
@@ -457,8 +456,7 @@ public class MainActivity extends Activity {
 
     /**
      * 控制音量条是否可拖动。
-     * 播放中拖动会实时改 player gain，但音频已按旧音量合成，容易让人误会；
-     * 生成中改音量会导致签名变化。所以这两个阶段一律锁住。
+     * 音量只是播放增益，不影响已生成的音频和导出文件，所以播放/生成期间也可以拖动。
      */
     private void setVolumeEditable(final boolean editable) {
         runOnUiThread(new Runnable() {
@@ -636,14 +634,13 @@ public class MainActivity extends Activity {
     private SeekBar seekVolume;
     private TextView tvVolume;
     /**
-     * 音量调节量，语义与 SSML 的 volume 一致：-100 ~ +100。
-     *   0   = 原始音量
-     *  +30  = 比原始大 30%（默认）
-     *  +100 = 最大
-     *  -100 = 静音
-     * SeekBar 的 0..200 格映射到 -100..+100。
+     * 播放音量 0 ~ 100（默认 100）。
+     *
+     * <p>生成时音频已经用 FFmpeg loudnorm 统一校准到目标响度，所以这里只控制
+     * 播放时的衰减（MediaPlayer.setVolume 只能 0..1，不能放大）。
+     * 导出文件始终使用校准后的固定响度，不受该值影响。
      */
-    private int volumePercent = 30;
+    private int volumePercent = 100;
     private Button btnStart;      // 开始转换
     private Button btnStop;       // 停止
     private Button btnPlay;       // 播放 / 暂停 / 续播（三态按钮）
@@ -777,7 +774,7 @@ public class MainActivity extends Activity {
             SharedPreferences sp = getSharedPreferences(PREFS_SESSION, MODE_PRIVATE);
             String text = sp.getString(K_TEXT, null);
             int rate = sp.getInt(K_RATE, 0);
-            int volume = sp.getInt(K_VOLUME, 130);
+            int volume = sp.getInt(K_VOLUME, 100);
             String voice = sp.getString(K_VOICE, null);
             String savedHash = sp.getString(K_TEXT_HASH, null);
 
@@ -788,11 +785,9 @@ public class MainActivity extends Activity {
             ratePercent = Math.max(-50, Math.min(50, rate));
             tvRate.setText((ratePercent >= 0 ? "+" : "") + ratePercent + "%");
 
-            // 音量：0..200 直接对应百分比
-            // 兼容旧格式：早期版本存的是 0~200（100=原始），新版是 -100~+100（0=原始）
-            if (volume > 100) volume = volume - 100;
-            volumePercent = Math.max(-100, Math.min(100, volume));
-            seekVolume.setProgress(volumePercent + 100);
+            // 播放音量：0..100（K_VOLUME 用了新 key，旧版本的 ±100 值不会混进来）
+            volumePercent = Math.max(0, Math.min(100, volume));
+            seekVolume.setProgress(volumePercent);
             tvVolume.setText(fmtVolume(volumePercent));
 
             restoredFromSession = true;
@@ -869,19 +864,57 @@ public class MainActivity extends Activity {
     private volatile boolean showingLostPlaceholder = false;
     /** 当前加载的音频在 Download/EdgeTTS/ 下的原始路径（缓存副本不算），用于写映射表。 */
     private volatile String loadedSourcePath = null;
+    /**
+     * 当前音频是否是「从音频库导入的现成 MP3」。
+     *
+     * <p>为 true 时点「生成音频」不再走 Edge TTS 合成，而是用当前歌曲信息
+     * （歌名 / 艺术家 / 专辑 / 年份 / 封面 / 歌词 / 背景音乐）重新加工这份 MP3，
+     * 写回它的原文件位置。选择新文本、重新合成、或导入 txt 时清掉此标记。
+     */
+    private volatile boolean loadedFromLibrary = false;
+    /**
+     * 导入 MP3 自带的歌词（USLT 里的 LRC 文本），加工时文本框没有可写歌词就原样保留。
+     * null 表示原文件没有可识别的 LRC 歌词。
+     */
+    private volatile String loadedUsltLyrics = null;
+    /**
+     * 导入 MP3 时 read() 出来的完整标签，供加工时继承 PRIV 映射表与原有歌词帧。
+     * 不是每个线程都安全共享，只在加载线程写、在生成线程读。
+     */
+    /**
+     * 导入 MP3 时 read() 出来的完整标签，供加工时继承原有歌词与封面。
+     * 不是每个线程都安全共享，只在加载线程写、在生成线程读。
+     */
+    private volatile Mp3Tag.Tags loadedTags = null;
+    /**
+     * 导入 MP3 的干净缓存副本（未加工过）。
+     * 加工时永远从这份副本出发再写回原文件，避免重复混入背景音乐、重复叠加标签。
+     */
+    private volatile String importedWorkPath = null;
+    /** 导入后用户是否重新选过封面；选过就用 CoverUtil 里的新图，否则沿用原文件内嵌封面。 */
+    private volatile boolean coverPickedForImported = false;
+    /** 导入 MP3 自带的原始歌词文本（来自 PRIV 映射表原文或 USLT 行文本），用于判断用户是否改过歌词。 */
+    private volatile String importedOriginalText = null;
+    /** 导入 MP3 是否自带精确的词级映射表（PRIV 帧）。 */
+    private volatile boolean importedExactMap = false;
+    /** 导入 MP3 的原文件名（不含扩展名），多次加工另存时继续用它做基础名。 */
+    private volatile String importedBaseName = null;
 
     /** 占位提示文本。 */
     private static final String TEXT_LOST_HINT = "音频原文本已丢失";
 
     /** 上次下载的完整 mp3 路径（用于避免重复生成）。 */
     private volatile String lastDownloadedPath = null;
-    /** 上次下载时的配置签名（文本指纹+音色+语速+音量），配置变了就不能复用。 */
+    /** 上次下载时的配置签名（文本指纹+音色+语速+响度算法版本），配置变了就不能复用。 */
     private volatile String lastDownloadedSignature = null;
 
-    /** 生成唯一配置签名：文本 + 音色 + 语速 + 音量 全一致才算同一个产物。 */
+    /**
+     * 生成唯一配置签名：文本 + 音色 + 语速 + 响度算法版本 全一致才算同一个产物。
+     * 播放音量只影响试听，不影响导出文件，所以不再进签名。
+     */
     private String buildSignature(String text) {
         return textHash(text) + "|" + getSelectedShortName()
-            + "|" + ratePercent + "|" + volumePercent;
+            + "|" + ratePercent + "|loudnorm-v1";
     }
 
     /** 记录本次下载的产物路径和配置签名。 */
@@ -1623,37 +1656,27 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * 把当前音量应用到播放器（实时生效，0~200% 全范围可调）。
+     * 把当前播放音量应用到播放器（实时生效，0~100%）。
      *
-     * 原理：生成音频时 SSML 固定用 +100% 合成（即 200% 实际音量），
-     * 所以 mp3 本身就是「满音量」版本。播放时只需按比例衰减：
-     *
-     *   用户想要 200% → gain 1.0（原样播放，就是满音量）
-     *   用户想要 130% → gain 0.65
-     *   用户想要 100% → gain 0.5
-     *   用户想要  50% → gain 0.25
-     *
-     * gain = 目标音量 / 200，因此整个 0~200% 区间都能实时调节。
+     * <p>生成时音频已经用 FFmpeg loudnorm 校准到固定目标响度，mp3 本身
+     * 就是「标准响度」版本。播放时只按比例衰减（MediaPlayer 的 setVolume
+     * 只能 0..1，不能放大），所以 100% = 原样播放校准后的成品。
      */
     private void applyVolumeToPlayer() {
         if (mediaPlayer == null) return;
         try {
-            // 音频是按 +100%（最大）合成的，播放时按比例衰减：
-            //   用户 +100 → gain 1.00（原样，最大）
-            //   用户    0 → gain 0.50（原始音量）
-            //   用户 -100 → gain 0.00（静音）
-            float gain = Math.max(0f, Math.min(1f, (volumePercent + 100) / 200f));
+            float gain = Math.max(0f, Math.min(1f, volumePercent / 100f));
             mediaPlayer.setVolume(gain, gain);
-            log("INFO", "音量 " + fmtVolume(volumePercent)
+            log("INFO", "播放音量 " + fmtVolume(volumePercent)
                 + " → gain " + String.format(Locale.US, "%.2f", gain));
         } catch (Throwable t) {
             log("WARN", "设置播放音量失败: " + t.getMessage());
         }
     }
 
-    /** 把 -100~+100 格式化成像 "+30%" 这样的显示文本。 */
+    /** 把 0~100 格式化成 "100%" 这样的显示文本。 */
     private static String fmtVolume(int v) {
-        return (v >= 0 ? "+" : "") + v + "%";
+        return v + "%";
     }
 
     /** 打开音频库前确保有文件权限。 */
@@ -3010,22 +3033,7 @@ public class MainActivity extends Activity {
      * @return 映射表文本；词表为空时返回 null
      */
     private String buildWordMapText(int totalDurationMs, int textLen, String fullText) {
-        if (mergedWordBoundaries.isEmpty()) return null;
-        StringBuilder sb = new StringBuilder();
-        String b64 = "";
-        try {
-            b64 = android.util.Base64.encodeToString(
-                (fullText == null ? "" : fullText).getBytes("UTF-8"),
-                android.util.Base64.NO_WRAP);
-        } catch (Throwable ignored) {}
-        sb.append(totalDurationMs).append('|')
-          .append(textLen).append('|')
-          .append(textHash(fullText)).append('|')
-          .append(b64).append('\n');
-        for (long[] wb : mergedWordBoundaries) {
-            sb.append(wb[0]).append(',').append(wb[1]).append(',').append(wb[2]).append('\n');
-        }
-        return sb.toString();
+        return WordMapText.build(totalDurationMs, textLen, fullText, mergedWordBoundaries);
     }
 
     /**
@@ -3265,14 +3273,12 @@ public class MainActivity extends Activity {
                     if (!src.exists() || src.length() == 0) {
                         throw new java.io.IOException("文件不存在或为空");
                     }
-
-                    // 注意：不能用 tts_ 前缀，onDestroy 会清理这类临时文件
+                    // 源文件位置：加工后写回这里
+                    final String sourcePath = (realPath != null && realPath.length() > 0)
+                        ? realPath : path;
+                    // 干净副本：后续每次加工都从它出发
                     File work = new File(getExternalCacheDir(), "loaded_audio_work.mp3");
                     final String workPath = work.getAbsolutePath();
-
-                    // 先清掉上一轮的分段/合并文件，再复制。
-                    // 关键：跳过 work 自己——上一次加载时 chunks 里的 audioFile 就是 work，
-                    // 如果复制后才清理，会把刚写好的文件删掉（表现：复制了 4MB，读出来 0KB）。
                     for (Chunk old : chunks) {
                         try {
                             if (old.audioFile != null
@@ -3290,8 +3296,7 @@ public class MainActivity extends Activity {
                         } catch (Exception ignored) {}
                     }
                     mergedAudioFile = null;
-                    mixedAudioData = null;   // 外部音频没有预混音，导出走纯人声
-
+                    mixedAudioData = null;
                     work.delete();
                     FileInputStream fis = new FileInputStream(src);
                     FileOutputStream fos = new FileOutputStream(work);
@@ -3304,8 +3309,6 @@ public class MainActivity extends Activity {
                     }
                     fis.close();
                     fos.close();
-
-                    // 校验复制结果：源文件有内容但复制出来是 0，说明读失败
                     if (copied <= 0 || work.length() <= 0) {
                         throw new java.io.IOException("音频文件读取失败（可能是权限或文件损坏）");
                     }
@@ -3314,122 +3317,101 @@ public class MainActivity extends Activity {
                     mergedTotalDurationMs = 0;
                     mergedWordBoundaries.clear();
 
-                    String text = etInput.getText().toString();
-                    Chunk c = new Chunk(work, text, 0);
+                    // 导入标记：点「生成音频」时走加工 MP3 的分支，而不是 Edge TTS 合成
+                    loadedSourcePath = sourcePath;
+                    importedWorkPath = workPath;
+                    importedBaseName = stripMp3Ext(new File(sourcePath).getName());
+                    loadedFromLibrary = true;
+                    coverPickedForImported = false;
+
+                    // 完整读一遍标签：歌曲信息、封面、原有歌词都从它来
+                    Mp3Tag.Tags tags = null;
+                    try {
+                        tags = Mp3Tag.read(work);
+                    } catch (Throwable t) {
+                        log("WARN", "读导入音频标签失败：" + t.getMessage());
+                    }
+                    loadedTags = tags;
+                    log("INFO", "★导入读取★ 源文件=" + sourcePath + "(" + src.length() + "B)"
+                        + " 标签封面=" + (tags == null ? "tags=null" : (tags.cover == null ? "无" : tags.cover.length + "B"))
+                        + " tagLength=" + (tags == null ? 0 : tags.tagLength)
+                        + " 标题=" + (tags == null ? "null" : tags.text("TIT2")));
+
+                    // 歌曲信息以文件为准（缺失字段清空，避免上一份音频的信息残留）
+                    AudioMeta meta = AudioMeta.load(MainActivity.this);
+                    meta.fillFromTags(tags, true);
+                    meta.save(MainActivity.this);
+
+                    // 歌词：优先 PRIV 映射表里的原文；没有就退到 USLT 的 LRC 文本
+                    String lyrics = null;
+                    final String[] origText = new String[1];
+                    boolean mapOk = false;
+                    try {
+                        mapOk = loadWordMap(workPath, origText);
+                    } catch (Throwable t) {
+                        log("WARN", "读导入音频映射表失败：" + t.getMessage());
+                    }
+                    if (mapOk && origText[0] != null && origText[0].length() > 0) {
+                        lyrics = origText[0];
+                        hasExactWordMap = true;
+                    } else if (tags != null && tags.usltText != null) {
+                        lyrics = LrcLyrics.toPlainText(tags.usltText);
+                        hasExactWordMap = false;
+                    } else {
+                        hasExactWordMap = false;
+                    }
+                    loadedUsltLyrics = (tags != null && tags.usltText != null) ? tags.usltText : null;
+                    importedOriginalText = lyrics;
+                    importedExactMap = (tags != null && tags.mapData != null
+                        && tags.mapData.trim().length() > 0);
+                    final String importedLyrics = lyrics;
+                    final String importedName = new File(sourcePath).getName();
+                    final Mp3Tag.Tags importedTags = tags;
+                    final boolean importedHasLyrics = importedLyrics != null && importedLyrics.length() > 0;
+
+                    Chunk c = new Chunk(work, importedHasLyrics ? importedLyrics : "", 0);
                     chunks.add(c);
 
-                    // 读回映射表：优先查真实下载目录（.ttsmap 存在那里），
-                    // 找不到再退回缓存副本旁边。这样从云端拉回并落盘后，
-                    // 下次加载就能直接命中本地，不必再联网。
-                    final String[] origText = new String[1];
-                    String lookupPathTmp = null;
-                    if (realPath != null && realPath.length() > 0) {
-                        File rmf = findExistingMapFile(realPath);
-                        if (rmf.exists() && rmf.length() > 0) {
-                            lookupPathTmp = realPath;
-                        }
-                    }
-                    if (lookupPathTmp == null) {
-                        File cmf = findExistingMapFile(path);
-                        if (cmf.exists() && cmf.length() > 0) lookupPathTmp = path;
-                        else lookupPathTmp = (realPath != null && realPath.length() > 0) ? realPath : path;
-                    }
-                    // 必须是 final：下面的匿名 Runnable 要读它
-                    final String lookupPath = lookupPathTmp;
-                    final boolean mapOk = loadWordMap(lookupPath, origText);
-                    log("INFO", "映射表查找路径：" + mapPathFor(lookupPath) + "（" + (mapOk ? "命中" : "未命中") + "）");
-
-                    // 顺手把这份 mp3 自带的封面读出来显示到转盘上（同时记下归属，供解锁判断）
-                    loadCoverFromAudio(lookupPath, origText[0]);
-
-                    // 同时把这份 mp3 的歌曲信息读进面板（标题/艺术家/专辑/两个歌词开关…）
-                    AudioMeta.loadFromAudioAsync(MainActivity.this, lookupPath, null);
-
-                    // 记住真实位置：映射表要写回这里，下次就能直接本地命中
-                    loadedSourcePath = (realPath != null && realPath.length() > 0)
-                        ? realPath : path;
-
-                    // 加载完立刻确认文件真的能用，避免"复制成功但被删"这类问题拖到点播放才暴露
-                    if (!work.exists() || work.length() <= 0) {
-                        throw new java.io.IOException("工作文件写入后不可用（"
-                            + (work.exists() ? work.length() + " 字节" : "文件不存在") + "）");
-                    }
-                    log("INFO", "已加载下载产物：" + path + " → " + work.getAbsolutePath()
-                        + "（" + (work.length() / 1024) + " KB）");
+                    final long durationMs = probeAudioDurationMs(sourcePath);
+                    if (durationMs > 0) mergedTotalDurationMs = (int) durationMs;
 
                     runOnUiThread(new Runnable() {
                         @Override public void run() {
-                            updateUiState(false);
-                            final String name = new File(path).getName();
-
-                            if (!mapOk) {
-                                // 没有映射表 → 无法知道原文，清空文本框并显示占位提示
-                                audioSourceText = null;
-                                hasExactWordMap = false;
-                                showTextLostPlaceholder();
-                                tvStatus.setText("已加载：" + name + "（原文已丢失，无法高亮定位）");
-                                log("WARN", "该音频没有映射表，已清空文本框并显示占位提示");
-                                return;
-                            }
                             clearTextLostPlaceholder();
-                            hasExactWordMap = true;
-
-                            final String t = origText[0];
-                            if (t == null || t.length() == 0) {
-                                // 有映射表但没存原文（旧版文件）
-                                // 原文拿不到，但文档身份仍要跟着这份音频走
-                                adoptDocumentIdentity(path, null);
-                                tvStatus.setText("已加载：" + name + " ✓  高亮精确对齐");
-                                return;
-                            }
-
-                            // 映射表带原文：只在「文本框有内容且与原文不同」时才问，其余情况直接填
-                            String current = etInput.getText().toString();
-
-                            // 情况1：文本框是空的 → 直接填入，不用问
-                            if (current.trim().length() == 0) {
+                            if (importedHasLyrics) {
                                 restoringSession = true;
-                                etInput.setText(t);
+                                etInput.setText(importedLyrics);
                                 restoringSession = false;
-                                tvCount.setText(t.length() + " 字");
-                                tvStatus.setText("已加载：" + name + " ✓  原文已填入，高亮精确对齐");
-                                audioSourceText = t;
-                                adoptDocumentIdentity(path, t);
-                                return;
+                                tvCount.setText(importedLyrics.length() + " 字");
+                                audioSourceText = importedLyrics;
+                                adoptDocumentIdentity(sourcePath, importedLyrics);
+                            } else {
+                                // 没有歌词：清空文本框，生成时只写歌曲信息
+                                restoringSession = true;
+                                etInput.setText("");
+                                restoringSession = false;
+                                tvCount.setText("0 字");
+                                audioSourceText = "";
+                                importedFileName = null;
+                                importedTextSnapshot = null;
                             }
-
-                            // 情况2：内容完全一致 → 什么都不用做
-                            if (current.equals(t)) {
-                                tvStatus.setText("已加载：" + name + " ✓  高亮精确对齐");
-                                audioSourceText = t;
-                                adoptDocumentIdentity(path, t);
-                                return;
+                            // 显示文件自带封面（可修改，不再锁定）
+                            if (coverPanel != null) {
+                                if (importedTags != null && importedTags.cover != null
+                                    && importedTags.cover.length > 0) {
+                                    coverPanel.showCover(importedTags.cover);
+                                } else {
+                                    coverPanel.showHint();
+                                }
                             }
-
-                            // 情况3：有内容且不一致 → 问用户要不要覆盖
-                            final String nameFinal = name;
-                            showConfirmDialog(
-                                "替换文本框内容？",
-                                "这个音频自带原文（" + t.length() + " 字）。\n\n"
-                                + "加载它会用这份原文替换你文本框里的内容"
-                                + (current.length() > 0 ? "（当前 " + current.length() + " 字，会被覆盖）" : "")
-                                + "，这样高亮才能和朗读严格对应。\n\n"
-                                + "选「取消」则保留当前文本，高亮按时间比例估算。",
-                                "替换",
-                                new Runnable() {
-                                    @Override public void run() {
-                                        restoringSession = true;
-                                        etInput.setText(t);
-                                        restoringSession = false;
-                                        tvCount.setText(t.length() + " 字");
-                                        tvStatus.setText("已加载：" + nameFinal + " ✓  原文已填入，高亮精确对齐");
-                                        audioSourceText = t;
-                                        clearTextLostPlaceholder();
-                                        // 把当前文档身份切成这份音频自己的名字，
-                                        // 否则之后点生成会误用上一份文档的名字去撞别人的文件
-                                        adoptDocumentIdentity(path, t);
-                                    }
-                                });
+                            coverLockedToAudio = false;
+                            coverLockedStem = null;
+                            coverLockedTextHash = null;
+                            updateUiState(false);
+                            tvStatus.setText("已导入：" + importedName
+                                + (importedHasLyrics ? " ✓  歌词已填入" : "（无歌词，可只写歌曲信息）"));
+                            log("INFO", "已导入音频：" + importedName
+                                + "，歌词=" + (importedHasLyrics ? importedLyrics.length() + " 字" : "无"));
                         }
                     });
                 } catch (final Throwable t) {
@@ -3437,7 +3419,7 @@ public class MainActivity extends Activity {
                     runOnUiThread(new Runnable() {
                         @Override public void run() {
                             updateUiState(false);
-                            tvStatus.setText("加载失败，将重新生成");
+                            tvStatus.setText("加载失败：" + t.getMessage());
                             lastDownloadedPath = null;
                             lastDownloadedSignature = null;
                         }
@@ -3446,6 +3428,20 @@ public class MainActivity extends Activity {
             }
         }, "EdgeTTS-loadCached");
         workerThread.start();
+    }
+
+    /** 读取音频时长（毫秒，本地解码即可，不联网）；失败返回 0。 */
+    private static long probeAudioDurationMs(String path) {
+        android.media.MediaMetadataRetriever r = new android.media.MediaMetadataRetriever();
+        try {
+            r.setDataSource(path);
+            String s = r.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION);
+            return s == null ? 0 : Long.parseLong(s.trim());
+        } catch (Throwable t) {
+            return 0;
+        } finally {
+            try { r.release(); } catch (Throwable ignored) {}
+        }
     }
 
 
@@ -3509,6 +3505,14 @@ public class MainActivity extends Activity {
         setContentView(R.layout.main);
 
         log("INFO", "App 启动, cacheDir=" + getExternalCacheDir().getAbsolutePath());
+        log("INFO", "★构建标记★ 导入MP3=另存新文件v3(带写MP3详细日志) 编译时间构建");
+
+        // MP3 标签读写详细日志（定位导入写坏/丢封面问题）
+        Mp3Tag.setLogger(new Mp3Tag.Log() {
+            @Override public void log(String level, String msg) {
+                MainActivity.this.log(level, msg);
+            }
+        });
 
         // 云端同步：注入日志回调
         MapCloud.setLogger(new MapCloud.Log() {
@@ -3725,7 +3729,8 @@ public class MainActivity extends Activity {
     private static final String K_TEXT        = "session_text";
     private static final String K_TEXT_HASH   = "session_text_hash";
     private static final String K_RATE        = "session_rate";
-    private static final String K_VOLUME      = "session_volume";
+    /** 播放音量（0~100）。用新 key，避免把旧版 ±100 的值误当成新语义。 */
+    private static final String K_VOLUME      = "session_volume_v2";
     private static final String K_VOICE       = "session_voice";
     private static final String K_SEG_COUNT   = "session_seg_count";
     /**
@@ -4197,12 +4202,10 @@ public class MainActivity extends Activity {
         seekRate.setProgress(30);
         tvRate.setText("+0%");
 
-        // 音量：SeekBar 0..200 直接就是实际音量百分比，默认 130%
+        // 播放音量：SeekBar 0..100 直接就是播放增益百分比，默认 100%
         seekVolume.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
-                volumePercent = progress - 100;   // 0..200 格 → -100..+100
-                if (volumePercent < -100) volumePercent = -100;
-                if (volumePercent > 100) volumePercent = 100;
+                volumePercent = Math.max(0, Math.min(100, progress));
                 tvVolume.setText(fmtVolume(volumePercent));
                 // 拖动时立刻作用到正在播放的音频
                 if (fromUser) {
@@ -4216,11 +4219,11 @@ public class MainActivity extends Activity {
                 }
             }
         });
-        // 如果已经恢复过设置就不覆盖，否则用默认 130%
+        // 如果已经恢复过设置就不覆盖，否则用默认 100%
         if (!restoredFromSession) {
-            seekVolume.setProgress(130);
-            volumePercent = 30;
-            tvVolume.setText(fmtVolume(30));
+            seekVolume.setProgress(100);
+            volumePercent = 100;
+            tvVolume.setText(fmtVolume(100));
         }
     }
 
@@ -4630,6 +4633,7 @@ public class MainActivity extends Activity {
                     @Override public void run() {
                         CoverUtil.clearCover(MainActivity.this);
                         if (coverPanel != null) coverPanel.showHint();
+                        if (loadedFromLibrary) coverPickedForImported = true;
                         showToast("封面已删除");
                         log("INFO", "封面已删除");
                     }
@@ -4792,6 +4796,8 @@ public class MainActivity extends Activity {
                                 if (ok) showToast(message);
                                 else showToastLong(message);
                                 log(ok ? "INFO" : "WARN", "封面：" + message);
+                                // 导入的 MP3 换了封面：加工时用新图覆盖原内嵌封面
+                                if (ok && loadedFromLibrary) coverPickedForImported = true;
                                 // 立刻刷新转盘：新图直接显示出来
                                 if (ok && coverPanel != null) coverPanel.refresh();
                             }
@@ -4995,11 +5001,27 @@ public class MainActivity extends Activity {
 						File out = new File(getExternalCacheDir(), "tts_preview.mp3");
 						out.delete();
 						io.github.whitemagic2014.tts.bean.Voice v = findVoiceByName(shortName);
-						DirectEdgeTTS.synthesize(v, finalText, out, 20000, edgeLog, ratePercent, volumePercent);
+						DirectEdgeTTS.synthesize(v, finalText, out, 20000, edgeLog, ratePercent);
 						for (String s : edgeLog) log("EDGE", s);
 						log("INFO", "试听合成完成, size=" + out.length());
 
-						if (!audioHasSound(out)) {
+						// 试听也走同一套响度校准，避免「正式生成很响、试听很小」
+						File playOut = out;
+						try {
+							File normOut = new File(getExternalCacheDir(), "tts_preview_norm.mp3");
+							LoudnessNormalizer.Result ln = LoudnessNormalizer.normalize(out, normOut);
+							if (ln.ok && ln.output != null && ln.output.exists() && ln.output.length() > 0) {
+								playOut = ln.output;
+								log("INFO", "试听响度校准：" + ln.message);
+							} else {
+								log("WARN", "试听响度校准未生效：" + ln.message);
+							}
+						} catch (Throwable t) {
+							log("WARN", "试听响度校准异常：" + t.getMessage());
+						}
+						final File previewFile = playOut;
+
+						if (!audioHasSound(previewFile)) {
 							final String reason = explainNoSound(finalText, v.getLocale());
 							log("WARN", "试听无声音: " + reason);
 							out.delete();
@@ -5018,7 +5040,7 @@ public class MainActivity extends Activity {
 								@Override public void run() {
 									updateUiState(false);
 									tvStatus.setText("试听合成完成 — 正在播放");
-									playOne(out);
+									playOne(previewFile);
 								}
 							});
 					} catch (final Throwable t) {
@@ -5057,6 +5079,13 @@ public class MainActivity extends Activity {
     // ======================= 主流程 =======================
 
     private void startSynthesizeAndPlay() {
+        // 分支一：当前是从音频库导入的现成 MP3 → 点生成只做「加工并写回」：
+        // 歌名/艺术家/封面等标签照写；文本框有歌词就写歌词，没有就只写歌曲信息。
+        if (loadedFromLibrary && importedWorkPath != null && loadedSourcePath != null) {
+            processImportedAudio();
+            return;
+        }
+        // 分支二：没有导入 MP3 → 走原来的 Edge TTS 合成
         // 占位提示不能被当成朗读内容
         if (showingLostPlaceholder) {
             showToast("请先输入或导入文本");
@@ -5106,12 +5135,12 @@ public class MainActivity extends Activity {
      * 确认后才调用这里。
      */
     private void doSynthesize(final String text) {
+        // 走合成分支：不再是「加工导入的 MP3」，清掉导入状态
+        clearImportedAudioState();
         currentAction = StopReason.SYNTHESIZING;
         setInputEditable(false, "生成中");   // 生成期间禁止改文本，否则分段和音频对不上
-        setVolumeEditable(false);            // 生成期间禁止拖音量，否则签名对不上
         final String shortName = getSelectedShortName();
         final int finalRate = ratePercent;
-        final int finalVolume = volumePercent;
 
         workerThread = new Thread(new Runnable() {
 				@Override public void run() {
@@ -5179,7 +5208,7 @@ public class MainActivity extends Activity {
 								if (userStopped) break;
 								try {
 									DirectEdgeTTS.synthesize(voice, pieces.get(i), out, 20000, edgeLog,
-										finalRate, finalVolume);
+										finalRate);
 									segOk = true;
 								} catch (Throwable segEx) {
 									segErr = segEx.getMessage();
@@ -5249,11 +5278,29 @@ public class MainActivity extends Activity {
 							// 合成完立刻合并成一个临时 mp3，供播放/下载共用
 							try {
 								mixedAudioData = null;   // 新一轮生成，旧混音作废
-								mergedAudioFile = new File(getCacheDir(), "edge_merged_" + System.currentTimeMillis() + ".mp3");
-								FileOutputStream fos = new FileOutputStream(mergedAudioFile);
+								long mergeStamp = System.currentTimeMillis();
+								File rawMerged = new File(getCacheDir(), "edge_merged_raw_" + mergeStamp + ".mp3");
+								FileOutputStream fos = new FileOutputStream(rawMerged);
 								fos.write(collectChunkBytes());
 								fos.close();
-								log("INFO", "已合并为临时文件: " + mergedAudioFile.getName() + " (" + mergedAudioFile.length() + " 字节)");
+								log("INFO", "已合并为临时文件: " + rawMerged.getName() + " (" + rawMerged.length() + " 字节)");
+
+								// 整篇统一做 EBU R128 响度校准（两遍 loudnorm，线性增益优先），
+								// 失败则回退到未校准音频，绝不阻断生成。
+								File normMerged = new File(getCacheDir(), "edge_merged_" + mergeStamp + ".mp3");
+								LoudnessNormalizer.Result ln = LoudnessNormalizer.normalize(rawMerged, normMerged);
+								int extraDelayMs = 0;
+								if (ln.ok && ln.output != null && ln.output.exists() && ln.output.length() > 0) {
+									mergedAudioFile = ln.output;
+									extraDelayMs = LoudnessNormalizer.REENCODE_DELAY_MS;
+									try { rawMerged.delete(); } catch (Throwable ignored) {}
+									log("INFO", "响度校准完成：" + ln.message
+										+ "（重编码延迟补偿 +" + extraDelayMs + "ms）");
+								} else {
+									mergedAudioFile = rawMerged;
+									try { if (normMerged.exists()) normMerged.delete(); } catch (Throwable ignored) {}
+									log("WARN", "响度校准未生效，使用未校准音频：" + ln.message);
+								}
 
 								// 重算全局 WordBoundary（时间累加 + 精确字符位置）
 								mergedWordBoundaries.clear();
@@ -5298,15 +5345,18 @@ public class MainActivity extends Activity {
 												}
 											}
 											mergedWordBoundaries.add(new long[]{
-												wb[0] + cumulativeMs,
-												wb[1] + cumulativeMs,
+												wb[0] + cumulativeMs + extraDelayMs,
+												wb[1] + cumulativeMs + extraDelayMs,
 												charPos
 											});
 										}
 									}
 									cumulativeMs += chunkMs;
 								}
-								mergedTotalDurationMs = cumulativeMs;
+								// 校准后的文件时长会因重编码略有变化（约 +22ms），以实际探测为准
+								long probedMs = mergedAudioFile != null
+									? probeAudioDurationMs(mergedAudioFile.getAbsolutePath()) : 0;
+								mergedTotalDurationMs = probedMs > 0 ? (int) probedMs : cumulativeMs + extraDelayMs;
 
 								// 兜底：如果词文本没对上（字符位置全是 0 或大量重复），改用时间比例均匀分配
 								int fullLen = fullTextForMap.length();
@@ -5749,6 +5799,7 @@ public class MainActivity extends Activity {
             mediaPlayer.setDataSource(file.getAbsolutePath());
             mediaPlayer.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
                     @Override public void onPrepared(MediaPlayer mp) {
+                        log("INFO", "合并onPrepared 收到：时长=" + mp.getDuration());
                         if (userStopped) return;
                         playerPrepared = true;
                         applyVolumeToPlayer();
@@ -5810,13 +5861,16 @@ public class MainActivity extends Activity {
                 });
             mediaPlayer.setOnErrorListener(new MediaPlayer.OnErrorListener() {
                     @Override public boolean onError(MediaPlayer mp, int what, int extra) {
+                        log("ERROR", "MediaPlayer 错误：what=" + what + "，extra=" + extra
+                            + "，文件=" + file.getAbsolutePath()
+                            + "，存在=" + file.exists() + "，大小=" + file.length());
                         stopCursorFollow();
                         userStopped = true;
                         currentAction = StopReason.NONE;
                         runOnUiThread(new Runnable() {
                                 @Override public void run() {
                                     setPlayerState(PlayerState.IDLE);
-                                    tvStatus.setText("播放错误，已停止");
+                                    tvStatus.setText("播放错误，已停止（" + what + "/" + extra + "）");
                                     hideProgress();
                                     updateUiState(false);
                                 }
@@ -6058,7 +6112,338 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * 导入 MP3 的加工入口。
+     *
+     * <p>点「生成音频」时如果当前是从音频库导入的 MP3，就走这里而不是 Edge TTS 合成：
+     * 用当前歌曲信息（歌名 / 艺术家 / 专辑 / 年份等）、封面、歌词、背景音乐
+     * 重新加工这份 MP3 并写回它原来的文件。
+     *
+     * <p>文本框有歌词就写歌词（SYLT + USLT/LRC + PRIV 映射表），没有就只写歌曲信息，
+     * 缺哪一项都不影响写入。
+     */
+    private void processImportedAudio() {
+        runWithFileAccess("加工导入的音频", new Runnable() {
+            @Override public void run() { processImportedAudioNow(); }
+        });
+    }
+
+    /**
+     * 加工导入的 MP3 并**另存为新文件**，原文件绝不覆盖。
+     *
+     * <p>没改歌曲信息 / 封面 / 歌词、没选 BGM 时走最稳的最小路径：
+     * 原标签原样保留，只补一个 TLEN 时长帧；
+     * 有改动时重建标签（歌曲信息 + 封面/歌词），选了 BGM 则先混音，最后都写真实时长。
+     * 新文件校验通过后，把它作为当前播放文件；原文件保持原样。
+     */
+    private void processImportedAudioNow() {
+        final String sourcePath = loadedSourcePath;
+        final String cleanPath = importedWorkPath;
+        if (sourcePath == null || cleanPath == null) {
+            showToastLong("导入的音频已失效，请从音频库重新选择");
+            return;
+        }
+        final File clean = new File(cleanPath);
+        if (!clean.exists() || clean.length() == 0) {
+            showToastLong("导入的音频副本已被清理，请重新选择");
+            return;
+        }
+        final String lyrics = showingLostPlaceholder ? "" : etInput.getText().toString();
+        final boolean hasLyrics = lyrics != null && lyrics.trim().length() > 0;
+        log("INFO", "★加工开始★ source=" + sourcePath
+            + " 干净副本=" + cleanPath + "(" + clean.length() + "B)"
+            + " 歌词=" + (hasLyrics ? lyrics.length() + "字" : "无")
+            + " loadedFromLibrary=" + loadedFromLibrary);
+        currentAction = StopReason.SYNTHESIZING;
+        userStopped = false;
+        setInputEditable(false, "加工中");
+        workerThread = new Thread(new Runnable() {
+            @Override public void run() {
+                runOnUiThread(new Runnable() { @Override public void run() {
+                    updateUiState(true);
+                    tvStatus.setText("正在加工并另存新文件…");
+                }});
+                File mixed = null;
+                File out = null;
+                try {
+                    AudioMeta meta = AudioMeta.load(MainActivity.this);
+                    Mp3Tag.Tags origTags = loadedTags;
+                    boolean bgmOn = BgmSettings.hasMusic(MainActivity.this);
+                    boolean lyricsUnchanged = hasLyrics && origTags != null
+                        && importedOriginalText != null && lyrics.equals(importedOriginalText);
+                    boolean metaChanged = !sameAudioMeta(origTags, meta);
+                    boolean lyricsChanged = hasLyrics
+                        ? !lyricsUnchanged
+                        : (importedOriginalText != null && importedOriginalText.length() > 0);
+                    boolean rebuild = bgmOn || coverPickedForImported || metaChanged || lyricsChanged;
+                    log("INFO", "导入加工：BGM=" + bgmOn + "，歌曲信息已改=" + metaChanged
+                        + "，封面已改=" + coverPickedForImported + "，歌词已改=" + lyricsChanged
+                        + "，方式=" + (rebuild ? "重建标签并写时长" : "保留原标签仅写时长"));
+                    log("INFO", "封面状态：coverPickedForImported=" + coverPickedForImported
+                        + " CoverUtil.hasCover=" + CoverUtil.hasCover(MainActivity.this)
+                        + " 原标签封面=" + (origTags == null ? "tags=null"
+                            : (origTags.cover == null ? "无" : origTags.cover.length + "B/" + origTags.coverMime)));
+                    log("INFO", "歌曲信息：title=" + meta.title + " artist=" + meta.artist
+                        + " album=" + meta.album + " 原标签title=" + (origTags == null ? "null" : origTags.text("TIT2")));
+
+                    File base = clean;
+                    if (bgmOn) {
+                        mixed = new File(getCacheDir(), "import_mix_" + System.currentTimeMillis() + ".mp3");
+                        log("INFO", "开始混入背景音乐（" + new File(BgmSettings.getMusicPath(MainActivity.this)).getName() + "）…");
+                        AudioMixer.Result r = AudioMixer.mix(clean,
+                            new File(BgmSettings.getMusicPath(MainActivity.this)),
+                            BgmSettings.getVolume(MainActivity.this),
+                            BgmSettings.getDuckLevel(MainActivity.this), mixed);
+                        if (!r.ok || r.output == null || !r.output.exists() || r.output.length() == 0) {
+                            throw new IOException("背景音乐混入失败：" + r.message);
+                        }
+                        base = r.output;
+                        log("INFO", "背景音乐混入完成：" + mixed.length() / 1024 + " KB");
+                    }
+                    out = new File(getCacheDir(), "import_out_" + System.currentTimeMillis() + ".mp3");
+                    copyLocalFile(base, out);
+                    log("INFO", "工作副本 out=" + out.getAbsolutePath() + " " + out.length() + "B"
+                        + "（来源于 " + (base == clean ? "干净原声" : "混音结果") + "）");
+                    long duration = probeAudioDurationMs(out.getAbsolutePath());
+                    if (duration <= 0) throw new IOException("读不出加工后音频的时长");
+                    String fileName = new File(sourcePath).getName();
+                    String stem = stripMp3Ext(fileName);
+                    if (meta.title == null || meta.title.trim().isEmpty()) meta.title = stem;
+
+                    String lrcText = null;
+                    if (!rebuild) {
+                        // 最小路径：保留原标签原始字节，只加 / 更新 TLEN
+                        log("INFO", "→ 调用 writeDurationOnly（保留原标签，只写时长）");
+                        if (!Mp3Tag.writeDurationOnly(out, duration)) {
+                            throw new IOException("写入时长失败（原标签格式不支持）");
+                        }
+                    } else {
+                        String mapText = null;
+                        byte[] syltFrame = null;
+                        if (hasLyrics) {
+                            if (lyricsUnchanged && origTags != null) {
+                                mapText = origTags.mapData;
+                                if (meta.writeSylt) {
+                                    syltFrame = origTags.syltFrame;
+                                    lrcText = origTags.usltText;
+                                }
+                            }
+                            if (mapText == null) {
+                                List<long[]> boundaries = LyricLines.buildProportionalBoundaries(lyrics, (int) duration);
+                                mapText = WordMapText.build((int) duration, lyrics.length(), lyrics, boundaries);
+                                if (meta.writeSylt) {
+                                    syltFrame = SyltLyrics.buildFrame(lyrics, boundaries, (int) duration);
+                                    lrcText = LrcLyrics.buildText(lyrics, boundaries, (int) duration);
+                                }
+                            }
+                        }
+                        byte[] cover = null;
+                        String coverMime = CoverUtil.coverMime();
+                        if (coverPickedForImported) {
+                            if (CoverUtil.hasCover(MainActivity.this)) {
+                                cover = CoverUtil.readCover(MainActivity.this);
+                            }
+                        } else if (origTags != null && origTags.cover != null && origTags.cover.length > 0) {
+                            cover = origTags.cover;
+                            coverMime = origTags.coverMime;
+                        }
+                        boolean ok = Mp3Tag.write(out, mapText, cover, coverMime, syltFrame, lrcText,
+                            meta.toFrames(duration), meta.writePriv);
+                        log("INFO", "→ Mp3Tag.write 返回=" + ok + " 封面写入=" + (cover == null ? "无" : cover.length + "B"));
+                        if (!ok) throw new IOException("写入标签失败（内容为空）");
+                    }
+
+                    final long check = probeAudioDurationMs(out.getAbsolutePath());
+                    if (check <= 0) throw new IOException("写出的文件无法解析，已中止（原文件未改动）");
+                    final Mp3Tag.Tags newTags = Mp3Tag.read(out);
+                    log("INFO", "写后校验：tagLength=" + newTags.tagLength
+                        + "，封面=" + (newTags.cover == null ? "无" : newTags.cover.length + "B")
+                        + "，标题=" + newTags.text("TIT2") + "，时长=" + check + "ms");
+
+                    // 另存新文件（不覆盖原文件）
+                    String baseName = (importedBaseName != null && importedBaseName.length() > 0)
+                        ? importedBaseName : stripMp3Ext(fileName);
+                    log("INFO", "→ 另存新文件 baseName=" + baseName + "（原文件 " + sourcePath + " 不动）");
+                    String savedPath = saveProcessedAsNewFile(out, baseName);
+                    log("INFO", "→ 另存完成 savedPath=" + savedPath);
+                    final long savedDuration = probeAudioDurationMs(savedPath);
+                    if (savedDuration <= 0) throw new IOException("新文件保存后无法解析：" + savedPath);
+
+                    // 播放副本单独存放；干净副本（importedWorkPath）保持不动
+                    File playback = new File(getExternalCacheDir(), "loaded_audio_playback.mp3");
+                    copyLocalFile(out, playback);
+                    mergedAudioFile = playback;
+                    chunks.clear();
+                    chunks.add(new Chunk(playback, hasLyrics ? lyrics : "", 0));
+                    loadedSourcePath = savedPath;
+                    loadedTags = newTags;
+                    if (rebuild) {
+                        try { meta.save(MainActivity.this); } catch (Throwable ignored) {}
+                        loadedUsltLyrics = hasLyrics ? lrcText : null;
+                        importedOriginalText = hasLyrics ? lyrics : null;
+                        importedExactMap = hasLyrics && newTags.mapData != null && newTags.mapData.length() > 0;
+                        audioSourceText = hasLyrics ? lyrics : "";
+                        if (hasLyrics) {
+                            try { loadWordMap(out.getAbsolutePath(), null); } catch (Throwable t) {
+                                log("WARN", "回读新歌词映射表失败：" + t.getMessage());
+                            }
+                        } else {
+                            mergedWordBoundaries.clear();
+                        }
+                        mergedTotalDurationMs = (int) savedDuration;
+                        hasExactWordMap = importedExactMap;
+                    } else {
+                        mergedTotalDurationMs = (int) savedDuration;
+                    }
+                    log("INFO", "已另存加工结果（原文件未改动）：" + savedPath
+                        + "，时长=" + savedDuration + "ms，方式=" + (rebuild ? "重建标签" : "仅写时长"));
+                    runOnUiThread(new Runnable() { @Override public void run() {
+                        currentAction = StopReason.NONE;
+                        updateUiState(false);
+                        setInputEditable(true);
+                        tvStatus.setText("已另存 ✓  " + new File(savedPath).getName());
+                        showToastLong("已另存新文件：" + savedPath);
+                    }});
+                } catch (final Throwable t) {
+                    logError("加工导入音频失败", t);
+                    runOnUiThread(new Runnable() { @Override public void run() {
+                        currentAction = StopReason.NONE;
+                        updateUiState(false);
+                        setInputEditable(true);
+                        tvStatus.setText("加工失败：" + t.getMessage());
+                        showToastLong("加工失败：" + t.getMessage());
+                    }});
+                } finally {
+                    try { if (out != null && out.exists()) out.delete(); } catch (Throwable ignored) {}
+                    try { if (mixed != null && mixed.exists()) mixed.delete(); } catch (Throwable ignored) {}
+                }
+            }
+        }, "EdgeTTS-import-process");
+        workerThread.start();
+    }
+
+    /** 当前 AudioMeta 是否和导入文件的原始标签完全一致（用于判断是否只需补时长）。 */
+    private static boolean sameAudioMeta(Mp3Tag.Tags tags, AudioMeta meta) {
+        if (tags == null || meta == null) return false;
+        String year = tags.text("TYER");
+        if (year.length() == 0) year = tags.text("TDRC");
+        return eqStr(meta.title, tags.text("TIT2"))
+            && eqStr(meta.artist, tags.text("TPE1"))
+            && eqStr(meta.album, tags.text("TALB"))
+            && eqStr(meta.albumArtist, tags.text("TPE2"))
+            && eqStr(meta.copyright, tags.text("TCOP"))
+            && eqStr(meta.genre, tags.text("TCON"))
+            && eqStr(meta.year, year);
+    }
+
+    private static boolean eqStr(String a, String b) {
+        String x = a == null ? "" : a.trim();
+        String y = b == null ? "" : b.trim();
+        return x.equals(y);
+    }
+
+    /**
+     * 把加工好的缓存文件另存到 Download/EdgeTTS/<原名>_已加工.mp3。
+     * 选一个当前不存在的文件名，绝不覆盖已有的文件（更不会覆盖原文件）。
+     */
+    private String saveProcessedAsNewFile(File out, String baseName) throws IOException {
+        File dir = new File(Environment.getExternalStoragePublicDirectory(
+            Environment.DIRECTORY_DOWNLOADS), "EdgeTTS");
+        boolean dirOk = dir.exists() || dir.mkdirs();
+        log("INFO", "另存：目录=" + dir.getAbsolutePath() + " 存在/创建=" + dirOk
+            + " 可写=" + dir.canWrite() + " 源文件=" + out.length() + "B");
+        File wanted = null;
+        for (int i = 1; i < 1000; i++) {
+            String suffix = (i == 1) ? "_已加工" : "_已加工(" + i + ")";
+            File f = new File(dir, baseName + suffix + ".mp3");
+            if (!f.exists()) { wanted = f; break; }
+        }
+        if (wanted == null) {
+            wanted = new File(dir, baseName + "_已加工_" + System.currentTimeMillis() + ".mp3");
+        }
+        log("INFO", "另存：目标文件=" + wanted.getAbsolutePath() + " 是否已存在=" + wanted.exists());
+        File tmp = new File(dir, wanted.getName() + ".tmp");
+        try {
+            copyLocalFile(out, tmp);
+            log("INFO", "另存：临时文件写入 " + tmp.length() + "B");
+            if (tmp.renameTo(wanted)) {
+                log("INFO", "另存：renameTo 成功，最终 " + wanted.length() + "B");
+                scanFile(wanted.getAbsolutePath());
+                return wanted.getAbsolutePath();
+            }
+            log("WARN", "新文件 renameTo 失败，改用 saveBytesToDownload：" + wanted.getAbsolutePath());
+        } catch (Throwable t) {
+            log("WARN", "新文件临时写入失败：" + t.getClass().getSimpleName() + " " + t.getMessage());
+        } finally {
+            try { if (tmp.exists() && !tmp.equals(wanted)) tmp.delete(); } catch (Throwable ignored) {}
+        }
+        // 退回原保存逻辑（先直接写 Environment 路径，再 MediaStore）
+        byte[] bytes = readLocalFile(out);
+        String saved = saveBytesToDownload("EdgeTTS/" + wanted.getName(), bytes, "audio/mpeg");
+        log("INFO", "另存：saveBytesToDownload 返回=" + saved);
+        if (saved == null) throw new IOException("另存新文件失败");
+        return saved;
+    }
+
+    /** 当前歌词是否就是导入文件自带的原文（未改动），可原样沿用其 PRIV 映射表与歌词帧。 */
+    private boolean canReuseImportedLyrics(String lyrics) {
+        return importedExactMap && importedOriginalText != null && lyrics.equals(importedOriginalText);
+    }
+
+    /** 复制本地文件。 */
+    private static void copyLocalFile(File src, File dst) throws IOException {
+        FileInputStream in = new FileInputStream(src);
+        FileOutputStream out = new FileOutputStream(dst);
+        try {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            out.flush();
+        } finally {
+            try { in.close(); } catch (Throwable ignored) {}
+            try { out.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** 读取整个本地文件为字节数组。 */
+    private static byte[] readLocalFile(File f) throws IOException {
+        FileInputStream in = new FileInputStream(f);
+        try {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            return bos.toByteArray();
+        } finally {
+            try { in.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** 去掉 .mp3 后缀。 */
+    private static String stripMp3Ext(String name) {
+        if (name == null) return "";
+        int dot = name.toLowerCase(Locale.US).lastIndexOf(".mp3");
+        return dot > 0 ? name.substring(0, dot) : name;
+    }
+
+    /** 清掉「导入 MP3 加工」状态：走合成、导入新文本时调用。 */
+    private void clearImportedAudioState() {
+        loadedFromLibrary = false;
+        importedWorkPath = null;
+        loadedTags = null;
+        loadedUsltLyrics = null;
+        importedOriginalText = null;
+        importedExactMap = false;
+        coverPickedForImported = false;
+        importedBaseName = null;
+    }
+
     private void doSave() {
+        // 导入的 MP3 点「导出音频」也按加工处理，写回原文件
+        if (loadedFromLibrary) {
+            processImportedAudioNow();
+            return;
+        }
         if (chunks.isEmpty()) { showToast("没有可保存的结果"); return; }
 
         // 命名规则统一走 buildOutputBaseName()：
@@ -6430,6 +6815,8 @@ public class MainActivity extends Activity {
 							log("INFO", "导入 txt 成功, " + text.length() + " 字 from " + uri);
 							runOnUiThread(new Runnable() {
 									@Override public void run() {
+										// 重新导入文本：脱离「加工导入 MP3」状态，点生成走 Edge TTS 合成
+										clearImportedAudioState();
 										// 登记进「文本指纹 → 标题」映射表，只增不删
 										rememberImport(importedName, text);
 										clearTextLostPlaceholder();
@@ -6501,4 +6888,3 @@ public class MainActivity extends Activity {
 			.show();
     }
 }
-

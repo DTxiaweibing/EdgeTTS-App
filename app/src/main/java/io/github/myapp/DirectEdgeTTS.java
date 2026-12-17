@@ -108,10 +108,10 @@ public class DirectEdgeTTS {
     public static void synthesize(Voice voice, String content, File outputFile,
                                   int connectTimeoutMs, List<String> edgeLog,
                                   int ratePercent) throws Exception {
-        synthesize(voice, content, outputFile, connectTimeoutMs, edgeLog, ratePercent, 130);
+        synthesize(voice, content, outputFile, connectTimeoutMs, edgeLog, ratePercent, 100);
     }
 
-    /** 带音量（0~150%）的合成入口。 */
+    /** 旧签名（volumePercent 已忽略）：合成音量固定 +0%，响度由 FFmpeg loudnorm 校准。 */
     public static void synthesize(Voice voice, String content, File outputFile,
                                   int connectTimeoutMs, List<String> edgeLog,
                                   int ratePercent, int volumePercent) throws Exception {
@@ -374,28 +374,21 @@ public class DirectEdgeTTS {
     }
 
     /**
-     * 音量换算：调用方传的是「实际音量百分比」0~200（100 = 原始音量），
-     * SSML 的 volume 参数接受的是「相对变化量」-100%~+100%。
-     * 所以直接减去 100 即可：130% → +30%，50% → -50%，200% → +100%。
-     */
-    /**
-     * SSML 音量：固定用 +100%（即 200% 原始音量）合成。
+     * SSML 音量：固定 +0%（Edge 原始输出）。
      *
-     * 这样做是为了「大音量合成、小音量播放」：
-     * 生成时一次性把音量做满，播放时用 MediaPlayer 增益按比例衰减，
-     * 于是 0~200% 全范围都能实时调节，拖动音量条立刻能听出变化。
-     *
-     * 实测 Edge 原始输出峰值只到 -1.6dB 左右，放大到 +100% 后削波约 0.02%，
-     * 人耳基本听不出失真。
+     * <p>实测 Edge 的 SSML volume 在 +50% 以上就会饱和：+100% 只比 +0% 高约
+     * 3.5dB（不是 6dB），而且 +100% 的 true peak 会贴近甚至超过 0dBTP。
+     * 所以这里不再预放大，避免先削波后校准；整篇合成后统一交给
+     * {@link LoudnessNormalizer} 用 FFmpeg loudnorm 校准响度并限制 true peak。
      */
-    public static final int SYNTH_VOLUME_BOOST = 200;
+    public static final int SYNTH_VOLUME_PERCENT = 100;
 
-    /** SSML 里的 volume 参数：固定 +100%，对应 200% 实际音量。 */
+    /** SSML 里的 volume 参数：固定 +0%，响度由 FFmpeg loudnorm 统一处理。 */
     private static String signedVolume() {
-        return "+100%";
+        return "+0%";
     }
 
-    /** 保留旧签名以兼容（参数被忽略，一律用满音量合成）。 */
+    /** 保留旧签名以兼容（参数被忽略，一律用 +0% 原始音量合成）。 */
     private static String signedVolume(int ignoredVolumePercent) {
         return signedVolume();
     }
@@ -414,4 +407,3 @@ public class DirectEdgeTTS {
         return new SimpleDateFormat("EEE MMM dd yyyy HH:mm:ss 'GMT'Z (zzzz)", Locale.ENGLISH).format(d);
     }
 }
-

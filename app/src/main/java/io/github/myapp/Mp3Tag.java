@@ -43,6 +43,19 @@ public final class Mp3Tag {
 
     private Mp3Tag() {}
 
+    // ===== 调试日志钩子：由 MainActivity 注入，定位导入 MP3 写坏/丢封面的问题 =====
+    public interface Log {
+        void log(String level, String msg);
+    }
+    private static volatile Log sLog = null;
+    public static void setLogger(Log l) { sLog = l; }
+    private static void d(String msg) {
+        Log l = sLog;
+        if (l != null) {
+            try { l.log("MP3TAG", msg); } catch (Throwable ignored) {}
+        }
+    }
+
     // ======================= 常量 =======================
 
     /** PRIV 帧的 owner 标识。 */
@@ -76,8 +89,18 @@ public final class Mp3Tag {
 
         /** 文件里有没有 SYLT 同步歌词帧。 */
         public boolean hasSylt;
+        /** 文件里有没有 USLT 歌词帧（LRC 文本）。 */
+        public boolean hasUslt;
         /** 文件里有没有 PRIV 私有帧（本 App 的映射表）。 */
         public boolean hasPriv;
+        /**
+         * 原样保留的 SYLT 帧（含 v2.3 帧头）。
+         * 导入外部 MP3 只改歌名/封面时，文本框里没有新歌词，
+         * 重新写标签不能把文件原有的歌词丢掉。
+         */
+        public byte[] syltFrame;
+        /** 原样保留的 USLT 歌词文本。 */
+        public String usltText;
 
         /** 取某个文本帧；没有返回空串（调用方不用判空）。 */
         public String text(String frameId) {
@@ -95,20 +118,32 @@ public final class Mp3Tag {
      */
     public static Tags read(File mp3) {
         Tags out = new Tags();
-        if (mp3 == null || !mp3.exists() || mp3.length() < ID3_HEADER_SIZE) return out;
+        if (mp3 == null || !mp3.exists() || mp3.length() < ID3_HEADER_SIZE) {
+            d("read: 文件为空/不存在/过小，跳过 path=" + (mp3 == null ? "null" : mp3.getAbsolutePath()));
+            return out;
+        }
 
         InputStream in = null;
         try {
             in = new FileInputStream(mp3);
             byte[] header = new byte[ID3_HEADER_SIZE];
-            if (readFully(in, header) < ID3_HEADER_SIZE) return out;
-            if (header[0] != 'I' || header[1] != 'D' || header[2] != '3') return out;
+            if (readFully(in, header) < ID3_HEADER_SIZE) {
+                d("read: 头不足10字节 " + mp3.getName());
+                return out;
+            }
+            if (header[0] != 'I' || header[1] != 'D' || header[2] != '3') {
+                d("read: 没有ID3头(前3字节=" + (char) header[0] + (char) header[1] + (char) header[2]
+                    + ") " + mp3.getName() + " 文件" + mp3.length() + "B");
+                return out;
+            }
 
             int version = header[3] & 0xFF;
             int flags = header[5] & 0xFF;
             int tagSize = synchsafeToInt(header, 6);
             if (tagSize <= 0 || tagSize > ID3_MAX_TAG_SIZE) return out;
             out.tagLength = ID3_HEADER_SIZE + tagSize;
+            d("read: " + mp3.getName() + " ID3v2." + version + " flags=" + flags
+                + " tagBody=" + tagSize + "B 总标签=" + out.tagLength + "B 文件=" + mp3.length() + "B");
 
             // 扩展头（v2.3 的 0x40 标志）先跳过
             if (version == 3 && (flags & 0x40) != 0) {
@@ -146,17 +181,38 @@ public final class Mp3Tag {
                     parsePriv(body, out);
                 } else if ("APIC".equals(fid)) {
                     parseApic(body, out);
+                    d("read: 帧 APIC 封面 " + body.length + "B mime=" + out.coverMime
+                        + " 图字节=" + (out.cover == null ? -1 : out.cover.length));
                 } else if ("SYLT".equals(fid)) {
-                    // 只记「有没有」，歌词内容交给播放器/映射表，不用再解一遍
+                    // 只记「有没有」并把帧体存下来：导入加工时如果用户没提供新歌词，
+                    // 原歌词要原样写回去，不能被这次重写标签弄丢。
                     out.hasSylt = true;
+                    if (out.syltFrame == null) {
+                        try {
+                            byte[] syltHeader = frameHeader("SYLT", body.length);
+                            byte[] full = new byte[syltHeader.length + body.length];
+                            System.arraycopy(syltHeader, 0, full, 0, syltHeader.length);
+                            System.arraycopy(body, 0, full, syltHeader.length, body.length);
+                            out.syltFrame = full;
+                        } catch (Throwable ignored) {}
+                    }
+                } else if ("USLT".equals(fid)) {
+                    out.hasUslt = true;
+                    if (out.usltText == null) parseUslt(body, out);
+                    d("read: 帧 USLT 歌词 " + body.length + "B text="
+                        + (out.usltText == null ? "null" : out.usltText.length() + "字"));
                 } else if (fid.charAt(0) == 'T') {
                     // TXXX 是「自定义键值」不是普通文本帧，单独跳过，
                     // 免得把键名当成值读出来
                     if (!"TXXX".equals(fid)) parseText(body, fid, out);
+                    d("read: 帧 " + fid + " = " + out.text(fid));
                 }
             }
+            d("read: " + mp3.getName() + " 读完 共帧字节=" + consumed
+                + " 封面=" + (out.cover == null ? "无" : out.cover.length + "B")
+                + " mapData=" + (out.mapData == null ? "无" : out.mapData.length() + "字"));
         } catch (Throwable t) {
-            // 读标签失败不影响播放，静默忽略
+            d("read: 异常 " + t.getClass().getSimpleName() + " " + t.getMessage());
         } finally {
             if (in != null) try { in.close(); } catch (Throwable ignored) {}
         }
@@ -203,6 +259,58 @@ public final class Mp3Tag {
             text = text.replace("\u0000", "").trim();
             if (text.length() > 0) out.texts.put(frameId, text);
         } catch (Throwable ignored) {}
+    }
+
+    /**
+     * 解析 USLT 帧体：编码(1) + 语言(3) + 内容描述(编码终止符) + 歌词文本。
+     *
+     * <p>只取歌词正文，用来在导入 MP3 加工时保留原歌词（LRC 文本原样暂存）。
+     */
+    private static void parseUslt(byte[] body, Tags out) {
+        try {
+            if (body.length < 5) return;
+            int enc = body[0] & 0xFF;
+            int p = 4;   // 跳过编码字节和 3 字节语言码
+            if (enc == 1 || enc == 2) {
+                while (p + 1 < body.length && !(body[p] == 0 && body[p + 1] == 0)) p += 2;
+                p += 2;
+            } else {
+                while (p < body.length && body[p] != 0) p++;
+                p++;
+            }
+            if (p >= body.length) return;
+            String text = decodeText(body, p, body.length - p, enc);
+            if (text != null && text.trim().length() > 0) out.usltText = text;
+        } catch (Throwable ignored) {}
+    }
+
+    /** 按 ID3 编码标识解码一段文本（去掉结尾的 0 终止符）。 */
+    private static String decodeText(byte[] body, int start, int len, int enc) {
+        if (len <= 0) return "";
+        if (enc == 1 || enc == 2) {
+            boolean le = true;
+            int s = start;
+            int n = len;
+            if (n >= 2 && (body[s] & 0xFF) == 0xFF && (body[s + 1] & 0xFF) == 0xFE) {
+                s += 2; n -= 2; le = true;
+            } else if (n >= 2 && (body[s] & 0xFF) == 0xFE && (body[s + 1] & 0xFF) == 0xFF) {
+                s += 2; n -= 2; le = false;
+            } else if (enc == 2) {
+                le = false;
+            }
+            while (n >= 2 && body[s + n - 1] == 0 && body[s + n - 2] == 0) n -= 2;
+            if (n <= 0) return "";
+            java.nio.charset.Charset cs = le
+                ? java.nio.charset.StandardCharsets.UTF_16LE
+                : java.nio.charset.StandardCharsets.UTF_16BE;
+            return new String(body, s, n, cs);
+        }
+        int n = len;
+        while (n > 0 && body[start + n - 1] == 0) n--;
+        java.nio.charset.Charset cs = (enc == 3)
+            ? java.nio.charset.StandardCharsets.UTF_8
+            : java.nio.charset.StandardCharsets.ISO_8859_1;
+        return new String(body, start, n, cs);
     }
 
     /** 解析 PRIV 帧：owner\0 + GZIP(映射表文本)。 */
@@ -325,25 +433,43 @@ public final class Mp3Tag {
      * @param writePriv false = 跳过 PRIV 帧（其余照写）
      */
     public static boolean write(File mp3, String mapData, byte[] cover, String coverMime,
-                                byte[] syltFrame, String usltText, List<String[]> metaFrames,
-                                boolean writePriv) {
-        if (mp3 == null || !mp3.exists() || mp3.length() == 0) return false;
+                                 byte[] syltFrame, String usltText, List<String[]> metaFrames,
+                                 boolean writePriv) {
+        d("write: === 开始 === file=" + (mp3 == null ? "null" : mp3.getAbsolutePath())
+            + (mp3 == null ? "" : " 大小=" + mp3.length() + "B"));
+        if (mp3 == null || !mp3.exists() || mp3.length() == 0) {
+            d("write: 文件无效，直接返回 false");
+            return false;
+        }
         // 关掉 PRIV 就从这一层开始当它没有，后面所有判断都跟着走
         if (!writePriv) mapData = null;
+        d("write: 入参 mapData=" + (mapData == null ? "null" : mapData.length() + "字")
+            + " cover=" + (cover == null ? "null" : cover.length + "B/" + coverMime)
+            + " sylt=" + (syltFrame == null ? "null" : syltFrame.length + "B")
+            + " uslt=" + (usltText == null ? "null" : usltText.length() + "字")
+            + " meta帧=" + (metaFrames == null ? 0 : metaFrames.size())
+            + " writePriv=" + writePriv);
         if (isEmpty(mapData) && (cover == null || cover.length == 0)
             && (syltFrame == null || syltFrame.length == 0) && isEmpty(usltText)
-            && (metaFrames == null || metaFrames.isEmpty())) return false;
+            && (metaFrames == null || metaFrames.isEmpty())) {
+            d("write: 所有内容为空，直接返回 false（不会写文件！）");
+            return false;
+        }
 
         File tmp = new File(mp3.getParentFile(), mp3.getName() + ".tagtmp");
+        d("write: 临时文件=" + tmp.getAbsolutePath());
         FileInputStream in = null;
         FileOutputStream out = null;
         try {
             // 1. 组装新标签
             byte[] tag = buildTag(mapData, cover, coverMime, syltFrame, usltText, metaFrames);
+            d("write: buildTag 结果=" + (tag == null ? "null" : tag.length + "B"));
             if (tag == null || tag.length == 0) return false;
 
             // 2. 计算原文件里音频数据的起始位置（跳过已有 ID3）
             int audioStart = probeId3Length(mp3);
+            d("write: 原标签长度 audioStart=" + audioStart + "B，原文件=" + mp3.length() + "B，"
+                + "预计新文件=" + (audioStart + (mp3.length() - audioStart) + tag.length) + "B");
 
             // 3. 写临时文件：新标签 + 原音频
             in = new FileInputStream(mp3);
@@ -370,15 +496,160 @@ public final class Mp3Tag {
             out = null;
             in.close();
             in = null;
+            d("write: 临时文件写完 大小=" + tmp.length() + "B");
 
             // 4. 原子替换
             if (!tmp.renameTo(mp3)) {
+                d("write: renameTo 失败，退回 copyOver 覆盖");
                 // 某些文件系统 renameTo 会失败，退回拷贝覆盖
                 copyOver(tmp, mp3);
                 if (!tmp.delete()) tmp.deleteOnExit();
+                d("write: copyOver 完成 最终大小=" + mp3.length() + "B");
+            } else {
+                d("write: renameTo 成功 最终大小=" + mp3.length() + "B");
             }
             return true;
         } catch (Throwable t) {
+            d("write: ★异常★ " + t.getClass().getName() + " " + t.getMessage()
+                + " 临时文件大小=" + (tmp.exists() ? tmp.length() : "不存在"));
+            return false;
+        } finally {
+            if (in != null) try { in.close(); } catch (Throwable ignored) {}
+            if (out != null) try { out.close(); } catch (Throwable ignored) {}
+            try { if (tmp.exists()) tmp.delete(); } catch (Throwable ignored) {}
+        }
+    }
+
+    // ======================= 只补时长 =======================
+
+    /**
+     * 只给 MP3 补/更新 TLEN（时长，毫秒）帧，**其余原始标签一律原样保留**：
+     * 歌名、艺术家、专辑、封面、歌词（USLT/SYLT/PRIV）以及其它不认识的帧都不动。
+     *
+     * <p>用于「导入 MP3 → 读取本来信息 → 把时间长度写进去」这个最小流程。
+     * 支持普通 ID3v2.3 / v2.4 标签（flags=0）；遇到扩展头 / 整体 unsync / footer
+     * 这类少见的复杂标签返回 false，交给调用方走完整重写。
+     * 没有 ID3 标签时新建一个只含 TLEN 的 v2.3 标签。
+     *
+     * @return true 表示已写回成功
+     */
+    public static boolean writeDurationOnly(File mp3, long durationMs) {
+        d("writeDur: === 开始 === file=" + (mp3 == null ? "null" : mp3.getAbsolutePath())
+            + " size=" + (mp3 == null ? -1 : mp3.length()) + "B duration=" + durationMs + "ms");
+        if (mp3 == null || !mp3.exists() || mp3.length() == 0 || durationMs <= 0) {
+            d("writeDur: 入参无效，返回 false");
+            return false;
+        }
+        File tmp = new File(mp3.getParentFile(), mp3.getName() + ".dur_tmp");
+        FileInputStream in = null;
+        FileOutputStream out = null;
+        try {
+            int version = 3;
+            boolean hadTag = false;
+            int audioStart = 0;
+            int tagSize = 0;
+            byte[] body = null;
+            in = new FileInputStream(mp3);
+            byte[] h = new byte[10];
+            if (readFully(in, h) == 10 && h[0] == 'I' && h[1] == 'D' && h[2] == '3') {
+                version = h[3] & 0xFF;
+                int flags = h[5] & 0xFF;
+                tagSize = synchsafeToInt(h, 6);
+                d("writeDur: 原标签 ID3v2." + version + " flags=" + flags + " tagBody=" + tagSize + "B");
+                if (version < 3 || version > 4 || tagSize <= 0 || tagSize > ID3_MAX_TAG_SIZE) {
+                    d("writeDur: 版本/大小不支持，返回 false");
+                    return false;
+                }
+                if (flags != 0 || tagSize > mp3.length()) {
+                    d("writeDur: flags!=0 或 tagSize>文件，返回 false（复杂标签，交给完整重写）");
+                    return false;
+                }
+                body = new byte[tagSize];
+                if (readFully(in, body) < tagSize) {
+                    d("writeDur: 标签体读取不足，返回 false");
+                    return false;
+                }
+                hadTag = true;
+                audioStart = 10 + tagSize;
+            } else {
+                d("writeDur: 原文件没有ID3标签，将新建仅含TLEN的v2.3标签");
+            }
+            in.close();
+            in = null;
+
+            // 逐帧抄原标签，只跳过旧的 TLEN
+            ByteArrayOutputStream frames = new ByteArrayOutputStream();
+            if (hadTag && body != null) {
+                int p = 0;
+                while (p + 10 <= body.length) {
+                    if (body[p] == 0) break;                         // padding
+                    String fid = new String(body, p, 4, "ISO-8859-1");
+                    int fsize = (version >= 4) ? synchsafeToInt(body, p + 4) : readInt(body, p + 4);
+                    if (fsize < 0 || p + 10 + fsize > body.length) {
+                        d("writeDur: ★帧错位★ fid=" + fid + " fsize=" + fsize
+                            + " 但剩余=" + (body.length - p - 10) + "B，返回 false（不冒险写，保护原封面）");
+                        return false;
+                    }
+                    d("writeDur: 保留原帧 " + fid + " " + fsize + "B"
+                        + ("TLEN".equals(fid) ? "（旧时长帧，将替换）" : ""));
+                    if (!"TLEN".equals(fid)) frames.write(body, p, 10 + fsize);
+                    p += 10 + fsize;
+                }
+            }
+            // 新 TLEN：ISO-8859-1 纯数字
+            byte[] num = String.valueOf(durationMs).getBytes("ISO-8859-1");
+            byte[] fb = new byte[10 + 1 + num.length];
+            System.arraycopy("TLEN".getBytes("ISO-8859-1"), 0, fb, 0, 4);
+            int fsize = 1 + num.length;
+            if (version >= 4) {
+                byte[] ss = intToSynchsafe(fsize);
+                System.arraycopy(ss, 0, fb, 4, 4);
+            } else {
+                fb[4] = (byte) ((fsize >>> 24) & 0xFF);
+                fb[5] = (byte) ((fsize >>> 16) & 0xFF);
+                fb[6] = (byte) ((fsize >>> 8) & 0xFF);
+                fb[7] = (byte) (fsize & 0xFF);
+            }
+            fb[10] = 0;                                               // 编码 0
+            System.arraycopy(num, 0, fb, 11, num.length);
+            frames.write(fb);
+            byte[] all = frames.toByteArray();
+
+            ByteArrayOutputStream tag = new ByteArrayOutputStream();
+            tag.write('I'); tag.write('D'); tag.write('3');
+            tag.write(version);
+            tag.write(0);
+            tag.write(0);                                             // flags=0
+            tag.write(intToSynchsafe(all.length));
+            tag.write(all);
+            byte[] newTag = tag.toByteArray();
+            d("writeDur: 新标签=" + newTag.length + "B（原标签体=" + tagSize + "B），音频起点=" + audioStart + "B");
+
+            in = new FileInputStream(mp3);
+            out = new FileOutputStream(tmp);
+            out.write(newTag);
+            skipFully(in, audioStart);
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            out.flush();
+            out.close();
+            out = null;
+            in.close();
+            in = null;
+            d("writeDur: 临时文件写完=" + tmp.length() + "B");
+            if (!tmp.renameTo(mp3)) {
+                d("writeDur: renameTo 失败，退回 copyOver 覆盖");
+                copyOver(tmp, mp3);
+                if (!tmp.delete()) tmp.deleteOnExit();
+                d("writeDur: copyOver 完成 最终=" + mp3.length() + "B");
+            } else {
+                d("writeDur: renameTo 成功 最终=" + mp3.length() + "B");
+            }
+            return true;
+        } catch (Throwable t) {
+            d("writeDur: ★异常★ " + t.getClass().getName() + " " + t.getMessage()
+                + " 临时文件=" + (tmp.exists() ? tmp.length() : "不存在"));
             return false;
         } finally {
             if (in != null) try { in.close(); } catch (Throwable ignored) {}

@@ -140,6 +140,32 @@ public final class LyricLines {
         }
     }
 
+    /**
+     * 没有词级时间信息时，按行在总时长里线性分配时间，生成一份「估算映射表」。
+     *
+     * <p>导入的外部 MP3 没有 WordBoundary，歌词只能按行近似对齐。
+     * 跟 {@link #split} 一样分行，保证 SYLT/LRC/PRIV 三份歌词的断行完全一致。
+     *
+     * @param fullText 歌词文本
+     * @param totalMs  音频总时长（毫秒）
+     * @return 每项 {startMs, endMs, charPos}；没有可用的行时返回空列表
+     */
+    public static List<long[]> buildProportionalBoundaries(String fullText, int totalMs) {
+        List<long[]> out = new ArrayList<long[]>();
+        List<Line> lines = split(fullText, null, totalMs);
+        if (lines.isEmpty()) return out;
+        int dur = Math.max(0, totalMs);
+        for (int i = 0; i < lines.size(); i++) {
+            Line line = lines.get(i);
+            long start = Math.max(0, line.startMs);
+            if (dur > 0 && start > dur) start = dur;
+            long end = (i + 1 < lines.size()) ? lines.get(i + 1).startMs : dur;
+            if (end < start) end = start;
+            out.add(new long[]{start, end, line.startChar});
+        }
+        return out;
+    }
+
     /** 这一行是否含真正的内容（字母 / 数字 / 汉字等），纯标点不算。 */
     private static boolean hasContent(String s) {
         if (s == null) return false;

@@ -11,6 +11,19 @@ plugins {
     id 'com.android.application'
 }
 
+// 发布签名：从仓库外的 keystore.properties 读取（与 D:\shrimpfarm 同一把 debug.keystore，
+// 保证 release 包能覆盖安装之前的版本）。密码只放在本地、已被 .gitignore 排除。
+// 没有该文件的机器：release 保持未签名，debug 回退默认调试签名，仍可正常开发编译。
+def keystorePropsFile = rootProject.file('keystore.properties')
+def keystoreProps = new Properties()
+if (keystorePropsFile.exists()) {
+    keystorePropsFile.withInputStream { stream ->
+        // 路径可能含中文，按 UTF-8 读取，避免 Properties 默认 ISO-8859-1 乱码
+        keystoreProps.load(new InputStreamReader(stream, 'UTF-8'))
+    }
+}
+def hasSigningConfig = keystorePropsFile.exists() && keystoreProps['storeFile']
+
 android {
     // 命名空间：R 类、BuildConfig 所在的包名，新版 AGP 必须写在这里
     namespace = 'io.github.myapp'
@@ -27,8 +40,8 @@ android {
         // 内容会延伸到状态栏下面，需要自行处理窗口边距后再调高
         targetSdk = 34
         // versionCode：整数，每次发布都要比上次大；versionName：显示给用户的版本名
-        versionCode = 3
-        versionName = '1.2'
+        versionCode = 4
+        versionName = '1.3'
     }
 
     // Java 语法版本
@@ -42,12 +55,33 @@ android {
     // ============================================================
     // 签名
     // ------------------------------------------------------------
+    // 电脑端 Gradle：从仓库外 keystore.properties 读取，V1/V2/V3 三签全开。
     // AIDE+ 用自己的签名文件（模块属性里设置），与本文件无关。
-    // 电脑端 gradlew 若要签 release 包，自行在本地加 signingConfigs。
     // 这里不写任何密码：build.gradle 进仓库，明文密码会留在 Git 历史里。
     // ============================================================
+    signingConfigs {
+        release {
+            if (hasSigningConfig) {
+                storeFile file(keystoreProps['storeFile'])
+                storePassword keystoreProps['storePassword']
+                keyAlias keystoreProps['keyAlias']
+                keyPassword keystoreProps['keyPassword']
+                // V1(JAR) 兼容老设备、V2 Android 7+、V3 Android 9+
+                enableV1Signing true
+                enableV2Signing true
+                enableV3Signing true
+            }
+        }
+    }
 
     buildTypes {
+        debug {
+            // 调试包也用发布密钥签名：与已发布的 release 包签名一致，同一台设备可直接覆盖安装。
+            // 没有 keystore.properties 的机器自动回退默认调试签名。
+            if (hasSigningConfig) {
+                signingConfig signingConfigs.release
+            }
+        }
         // AIDE+ 只读取 release 构建类型的配置
         release {
             // 代码混淆与压缩（R8）；开启后增量构建失效，打包会变慢
@@ -56,6 +90,9 @@ android {
             shrinkResources = false
             // 混淆规则：内置优化规则 + 模块自己的 proguard-rules.pro
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (hasSigningConfig) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 }

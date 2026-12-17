@@ -58,6 +58,34 @@ public final class LrcLyrics {
         return sb.length() == 0 ? null : sb.toString();
     }
 
+    /**
+     * 从 LRC 文本还原成「纯歌词」文本（去掉行首的 [mm:ss.xx] 时间标签）。
+     *
+     * <p>导入外部 MP3 时，USLT 帧里通常是一份 LRC；把它还原成纯文本填进输入框，
+     * 用户可以直接改歌词、再点生成写回同一份 MP3。没有时间标签时原样返回。
+     *
+     * @param lrc 歌词文本（可能为 LRC）
+     * @return 纯文本歌词；输入为空或无可用行时返回空串
+     */
+    public static String toPlainText(String lrc) {
+        if (lrc == null || lrc.trim().isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        String[] lines = lrc.split("\\r?\\n");
+        for (String line : lines) {
+            String s = line == null ? "" : line.trim();
+            // 去掉行首连续的时间标签 / 元信息标签（如 [00:03.01] [ar:xxx]）
+            while (s.startsWith("[")) {
+                int close = s.indexOf(']');
+                if (close <= 0) break;
+                s = s.substring(close + 1).trim();
+            }
+            if (s.isEmpty()) continue;
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(s);
+        }
+        return sb.toString();
+    }
+
     /** 追加一个 [mm:ss.xx] 时间标签（毫秒按规定截成两位厘秒）。 */
     private static void appendTimeTag(StringBuilder sb, long ms) {
         long totalSec = ms / 1000L;

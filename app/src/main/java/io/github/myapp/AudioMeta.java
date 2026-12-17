@@ -188,21 +188,58 @@ public final class AudioMeta {
      * @return 是否填充了任何字段
      */
     public boolean fillFromTags(Mp3Tag.Tags tags) {
-        if (tags == null) return false;
+        return fillFromTags(tags, false);
+    }
+
+    /**
+     * 同上，但可以指定是否「完全按文件来」。
+     *
+     * <p>导入 MP3 重新加工时必须用 replaceAll=true：面板代表的就是这份文件，
+     * 文件里没有的字段要清空，否则上一份音频残留的艺术家/专辑会被写进新文件。
+     *
+     * @param tags       从 mp3 读出的标签；null 直接返回 false
+     * @param replaceAll true = 文件缺失的字段也清空；false = 只覆盖有值的字段
+     * @return 是否填充/清点了任何内容
+     */
+    public boolean fillFromTags(Mp3Tag.Tags tags, boolean replaceAll) {
+        if (tags == null) {
+            if (!replaceAll) return false;
+            title = ""; titleFromImport = false; artist = ""; album = "";
+            albumArtist = ""; copyright = ""; genre = ""; year = "";
+            writeSylt = true; writePriv = true;
+            return true;
+        }
         boolean any = false;
         String v;
-        v = tags.text("TIT2"); if (v.length() > 0) { title = v; titleFromImport = false; any = true; }
-        v = tags.text("TPE1"); if (v.length() > 0) { artist = v; any = true; }
-        v = tags.text("TALB"); if (v.length() > 0) { album = v; any = true; }
-        v = tags.text("TPE2"); if (v.length() > 0) { albumArtist = v; any = true; }
-        v = tags.text("TCOP"); if (v.length() > 0) { copyright = v; any = true; }
-        v = tags.text("TCON"); if (v.length() > 0) { genre = v; any = true; }
-        v = tags.text("TYER"); if (v.length() > 0) { year = v; any = true; }
-        // 开关按文件实际内容还原：有 SYLT 帧就是「是」，没有就是「否」。
-        // 这比读 SharedPreferences 更准 —— 它反映的是这份音频真实的构成。
-        writeSylt = tags.hasSylt;
-        writePriv = tags.hasPriv;
-        return any;
+        v = tags.text("TIT2");
+        if (v.length() > 0) { title = v; titleFromImport = false; any = true; }
+        else if (replaceAll) { title = ""; titleFromImport = false; }
+        v = tags.text("TPE1");
+        if (v.length() > 0) { artist = v; any = true; } else if (replaceAll) artist = "";
+        v = tags.text("TALB");
+        if (v.length() > 0) { album = v; any = true; } else if (replaceAll) album = "";
+        v = tags.text("TPE2");
+        if (v.length() > 0) { albumArtist = v; any = true; } else if (replaceAll) albumArtist = "";
+        v = tags.text("TCOP");
+        if (v.length() > 0) { copyright = v; any = true; } else if (replaceAll) copyright = "";
+        v = tags.text("TCON");
+        if (v.length() > 0) { genre = v; any = true; } else if (replaceAll) genre = "";
+        // 年份：新版工具（ID3v2.4）多写 TDRC，老文件用 TYER，两个都认
+        v = tags.text("TYER");
+        if (v.length() == 0) v = tags.text("TDRC");
+        if (v.length() > 0) { year = v; any = true; } else if (replaceAll) year = "";
+        // 导入现成 MP3 时默认都写：有文本框内容就写歌词，
+        // 不能被「原文件恰好没有这两帧」默认成否，否则用户填了歌词也写不进去。
+        // 用户仍可在面板里手动关掉。
+        if (replaceAll) {
+            writeSylt = true;
+            writePriv = true;
+        } else {
+            // 恢复旧音频时按文件实际内容还原：有 SYLT 帧就是「是」，没有就是「否」。
+            writeSylt = tags.hasSylt;
+            writePriv = tags.hasPriv;
+        }
+        return any || replaceAll;
     }
 
     /**

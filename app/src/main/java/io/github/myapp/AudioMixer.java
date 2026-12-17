@@ -34,6 +34,14 @@ public final class AudioMixer {
 
     private AudioMixer() {}
 
+    /**
+     * 混音末端限幅：amix 用了 normalize=0，两路是直接相加，峰值可能超过 0dBFS。
+     * 这里把上限压到约 -1.5dBFS（0.841），并关掉 alimiter 默认的自动增益
+     * （level=0，否则它会自己把输出再拉高）；latency=1 补偿限幅器的 lookahead 延迟。
+     */
+    private static final String FINAL_LIMITER =
+        ",alimiter=limit=0.841:attack=5:release=50:level=0:latency=1";
+
     /** 混音结果。 */
     public static class Result {
         public boolean ok;
@@ -245,7 +253,8 @@ public final class AudioMixer {
         String baseBg = "[1:a]volume=" + vol;
         if (duckLevel == BgmSettings.DUCK_OFF) {
             return baseBg + "[bg];"
-                 + "[0:a][bg]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]";
+                 + "[0:a][bg]amix=inputs=2:duration=first:dropout_transition=0:normalize=0"
+                 + FINAL_LIMITER + "[a]";
         }
 
         int ratio;
@@ -271,7 +280,8 @@ public final class AudioMixer {
              + "[0:a]asplit=2[voice][voiceSC];"
              + "[bgRaw][voiceSC]sidechaincompress=threshold=0.01:ratio=" + ratio
              + ":attack=" + attackMs + ":release=" + releaseMs + ":knee=1[ducked];"
-             + "[voice][ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]";
+             + "[voice][ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0"
+             + FINAL_LIMITER + "[a]";
     }
 
     /** 把参数拼成一行给人看（仅日志用，不用于执行）。 */

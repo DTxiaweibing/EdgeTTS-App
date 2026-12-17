@@ -27,6 +27,7 @@ keystore/
 
 # 签名密码：本地文件，只提交 .example 模板
 signing.properties
+keystore.properties
 
 # 打包产物：体积大且可重新生成
 app/release/

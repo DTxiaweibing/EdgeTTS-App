@@ -105,4 +105,6 @@ dependencies {
     implementation fileTree(dir: 'libs', include: ['*.jar'])
     // 背景音乐混音用 FFmpeg：jar 在 libs/ffmpeg-kit-audio.jar，
     // 原生库在 src/main/jniLibs/arm64-v8a/（手动放置，AIDE+ 不走 Gradle 下载）
+    // JVM 单元测试（已有+新增测试）；JUnit 4.13.2, EPL-1.0.
+    testImplementation 'junit:junit:4.13.2'
 }

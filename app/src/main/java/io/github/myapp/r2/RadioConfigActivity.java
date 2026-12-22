@@ -3,7 +3,13 @@ package io.github.myapp.r2;
 import android.app.Activity;
 import android.app.DatePickerDialog;
 import android.app.TimePickerDialog;
+import android.content.res.ColorStateList;
+import android.graphics.Typeface;
 import android.os.Bundle;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.TypefaceSpan;
 import android.view.View;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
@@ -171,8 +177,16 @@ public final class RadioConfigActivity extends Activity {
             cb.setText(item.getKey() + " (" + item.getSizeBytes() + "B)");
             cb.setTag(item);
             cb.setChecked(existing.contains(item.getKey()));
+            cb.setTextSize(14f);
+            cb.setTextColor(0xFF222222);
+            cb.setButtonTintList(ColorStateList.valueOf(0xFF2563EB));
+            cb.setPadding(0, dp(6), 0, dp(6));
             list.addView(cb);
         }
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
     private Set<String> existingKeys() {
@@ -196,8 +210,8 @@ public final class RadioConfigActivity extends Activity {
 
     private void setSpinner(int id, List<String> names) {
         Spinner sp = findViewById(id);
-        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, names);
-        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, R.layout.item_radio_spinner, names);
+        adapter.setDropDownViewResource(R.layout.item_radio_spinner_dropdown);
         sp.setAdapter(adapter);
     }
 
@@ -347,8 +361,21 @@ public final class RadioConfigActivity extends Activity {
         remoteState = saved;
         lastSha = newSha;
         store.saveState(saved);
-        setStatus("上传成功 sha=" + newSha);
+        showUploadSuccess(newSha);
         Toast.makeText(this, "上传成功", Toast.LENGTH_SHORT).show();
+    }
+
+    private void showUploadSuccess(String sha) {
+        SpannableStringBuilder sb = new SpannableStringBuilder();
+        sb.append("上传成功\n");
+        int start = sb.length();
+        sb.append("sha ").append(sha);
+        sb.setSpan(new ForegroundColorSpan(0xFF10B981), start, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.setSpan(new TypefaceSpan("monospace"), start, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        TextView status = findViewById(R.id.tvStatus);
+        status.setTextColor(0xFF374151);
+        status.setTypeface(Typeface.DEFAULT);
+        status.setText(sb);
     }
 
     private RemoteConfigState stateFromLastJson(String newSha) {
@@ -450,7 +477,12 @@ public final class RadioConfigActivity extends Activity {
         if (v instanceof EditText) ((EditText) v).setText(value == null ? "" : value);
     }
 
-    private void setStatus(String msg) { ((TextView) findViewById(R.id.tvStatus)).setText(msg == null ? "" : msg); }
+    private void setStatus(String msg) {
+        TextView tv = findViewById(R.id.tvStatus);
+        tv.setTextColor(0xFF374151);
+        tv.setTypeface(Typeface.DEFAULT);
+        tv.setText(msg == null ? "" : msg);
+    }
     private void showError(Exception e) { setStatus("失败: " + safeMsg(e)); }
     private static String safeMsg(Exception e) { return e == null || e.getMessage() == null ? "未知错误" : e.getMessage(); }
     private static int parseInt(String s) { try { return Integer.parseInt(s.trim()); } catch (Exception e) { return 0; } }

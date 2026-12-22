@@ -56,7 +56,7 @@ public final class RadioJsonGenerator {
         requireText(config.getSessionTitle(), "节目标题不能为空");
         requireText(config.getMainVideoKey(), "主视频不能为空");
         requireText(config.getWarmupVideoKey(), "暖场视频不能为空");
-        requireText(config.getCooldownVideoKey(), "冷却视频不能为空");
+        requireText(config.getCooldownVideoKey(), "散场视频不能为空");
         if (config.getMainStartSec() <= 0) {
             throw new IllegalArgumentException("正片开始时间不能为空");
         }

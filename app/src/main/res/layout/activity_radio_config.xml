@@ -172,7 +172,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content" />
 
-        <TextView style="@style/RadioLabel" android:text="⑭ 冷却视频 cooldown_video（.mp4）" />
+        <TextView style="@style/RadioLabel" android:text="⑭ 散场视频 cooldown_video（.mp4）" />
         <Spinner
             android:id="@+id/spCooldownVideo"
             android:layout_width="match_parent"

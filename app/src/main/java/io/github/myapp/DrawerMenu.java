@@ -52,7 +52,8 @@ final class DrawerMenu {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         View panel = LayoutInflater.from(activity).inflate(R.layout.drawer_menu, root, false);
-        int width = (int) (activity.getResources().getDisplayMetrics().widthPixels * 0.72f);
+        // 菜单面板固定占屏幕宽度的 1/3
+        int width = activity.getResources().getDisplayMetrics().widthPixels / 3;
         FrameLayout.LayoutParams panelParams = new FrameLayout.LayoutParams(
                 width, ViewGroup.LayoutParams.MATCH_PARENT);
         panelParams.gravity = Gravity.START;

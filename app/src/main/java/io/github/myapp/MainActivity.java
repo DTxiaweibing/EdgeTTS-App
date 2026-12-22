@@ -1,3 +1,4 @@
+// standards-exempt: 存量单文件 Activity（约 4500 有效行），本次仅新增「长按状态栏清除导入 MP3」入口，拆分重构成本高于本次改动
 package io.github.myapp;
 
 import android.app.Activity;
@@ -4260,6 +4261,23 @@ public class MainActivity extends Activity {
             tvStatus.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) { showAudioLibrary(); }
             });
+            // 长按状态栏 → 清除从音频库导入的 MP3，回到正常 TTS 生成流程
+            tvStatus.setOnLongClickListener(new View.OnLongClickListener() {
+                @Override public boolean onLongClick(View v) {
+                    confirmClearImportedMp3();
+                    return true;
+                }
+            });
+        }
+        // 状态栏空白区域也支持长按（tvStatus 只占左边一部分）
+        View statusRow = findViewById(R.id.statusRow);
+        if (statusRow != null) {
+            statusRow.setOnLongClickListener(new View.OnLongClickListener() {
+                @Override public boolean onLongClick(View v) {
+                    confirmClearImportedMp3();
+                    return true;
+                }
+            });
         }
     }
 
@@ -6436,6 +6454,86 @@ public class MainActivity extends Activity {
         importedExactMap = false;
         coverPickedForImported = false;
         importedBaseName = null;
+    }
+
+    /**
+     * 长按底部状态栏：确认后清除从音频库导入的 MP3。
+     *
+     * <p>导入 MP3 后，点「生成语音」会一直走「加工导入文件」分支，
+     * 想用 TTS 重新生成新 MP3 时没有出口。这里提供一个显式操作：
+     * 清掉导入状态、缓存副本、歌曲信息与封面，文本框内容保留，
+     * 之后点生成就回到正常的 Edge TTS 合成流程。
+     */
+    private void confirmClearImportedMp3() {
+        if (!loadedFromLibrary && importedWorkPath == null) {
+            showToast("当前没有导入的 MP3");
+            return;
+        }
+        showConfirmDialog(
+            "清除已导入的 MP3",
+            "清除后不再加工这份 MP3，可以直接输入文本、点「生成语音」生成新的 MP3。\n\n"
+                + "文本框里的内容会保留；歌曲信息与封面会恢复默认。",
+            "取消", null,
+            "清除", new Runnable() {
+                @Override public void run() { clearImportedMp3Now(); }
+            });
+    }
+
+    /** 真正清除导入 MP3 的状态与缓存文件（由长按确认框调用）。 */
+    private void clearImportedMp3Now() {
+        // 播放/生成中先停止，避免删掉正在使用的缓存文件
+        if (uiBusy || playerState != PlayerState.IDLE) {
+            stopAll();
+        }
+        clearImportedAudioState();
+        loadedSourcePath = null;
+        for (Chunk c : chunks) {
+            if (c.audioFile != null) {
+                try { c.audioFile.delete(); } catch (Exception ignored) {}
+            }
+        }
+        chunks.clear();
+        failedSegments.clear();
+        if (mergedAudioFile != null) {
+            try { mergedAudioFile.delete(); } catch (Exception ignored) {}
+        }
+        mergedAudioFile = null;
+        mixedAudioData = null;
+        mergedTotalDurationMs = 0;
+        mergedWordBoundaries.clear();
+        audioSourceText = null;
+        hasExactWordMap = false;
+        currentPlayIndex = 0;
+        prevPlayedMs = 0;
+        // 导入 MP3 的文档身份不能再沿用，否则生成时会撞上同名的旧文件
+        importedFileName = null;
+        importedTextSnapshot = null;
+        try {
+            getSharedPreferences(PREFS_SESSION, MODE_PRIVATE).edit()
+                .remove(K_IMPORT_NAME)
+                .remove(K_IMPORT_HASH)
+                .apply();
+        } catch (Throwable ignored) {}
+        // 歌曲信息来自导入的 MP3，清掉避免写进新生成的音频
+        try {
+            AudioMeta meta = AudioMeta.load(this);
+            meta.title = "";
+            meta.titleFromImport = false;
+            meta.artist = "";
+            meta.album = AudioMeta.DEFAULT_ALBUM;
+            meta.albumArtist = "";
+            meta.copyright = "";
+            meta.genre = "";
+            meta.year = "";
+            meta.save(this);
+        } catch (Throwable t) {
+            log("WARN", "清除导入 MP3 的歌曲信息失败: " + t.getMessage());
+        }
+        unlockCoverAndRestore();
+        clearTextLostPlaceholder();
+        updateUiState(false);
+        tvStatus.setText("已清除导入的 MP3，可以直接生成新的音频");
+        log("INFO", "已清除导入的 MP3，回到 TTS 合成流程");
     }
 
     private void doSave() {

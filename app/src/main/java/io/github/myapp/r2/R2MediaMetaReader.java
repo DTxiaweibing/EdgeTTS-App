@@ -8,7 +8,7 @@ public final class R2MediaMetaReader {
 
     private static final int MP3_HEAD_BYTES = 64 * 1024;
     private static final int MP4_HEAD_BYTES = 256 * 1024;
-    private static final int MP4_TAIL_BYTES = 256 * 1024;
+    private static final int MP4_TAIL_BYTES = 4 * 1024 * 1024;
 
     private final RangeSource source;
 
@@ -42,12 +42,8 @@ public final class R2MediaMetaReader {
 
     private byte[] safeRead(String key, long start, long endInclusive) {
         if (endInclusive < start || sizeUnknown(endInclusive)) return new byte[0];
-        try {
-            byte[] bytes = source.read(key, start, endInclusive);
-            return bytes == null ? new byte[0] : bytes;
-        } catch (RuntimeException e) {
-            return new byte[0];
-        }
+        byte[] bytes = source.read(key, start, endInclusive);
+        return bytes == null ? new byte[0] : bytes;
     }
 
     private static long end(long sizeBytes, int maxBytes) {

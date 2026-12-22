@@ -31,6 +31,7 @@ public final class RadioConfigActivity extends Activity {
     private RemoteConfigState remoteState;
     private String lastJson;
     private String lastSha;
+    private String scannedBucket = "";
     private final List<R2Item> mp3Items = new ArrayList<>();
     private final List<R2Item> mp4Items = new ArrayList<>();
 
@@ -78,22 +79,29 @@ public final class RadioConfigActivity extends Activity {
     private void scanR2() {
         if (!requireCredentials()) return;
         final String prefix = text(R.id.etPrefix);
+        final String bucket = selectedBucket();
         setStatus("正在扫描 R2...");
-        BackgroundExecutor.run(() -> doScan(prefix), result -> applyScan(result), e -> showError(e));
+        BackgroundExecutor.run(() -> doScan(bucket, prefix), result -> applyScan(result), e -> showError(e));
     }
 
-    private ScanResult doScan(String prefix) {
+    private ScanResult doScan(String selected, String prefix) {
         R2Client client = new R2Client(credentials);
-        List<R2Item> buckets = client.listBuckets();
+        List<String> names = listBucketNames(client);
+        String bucket = (selected == null || selected.isEmpty()) ? first(names) : selected;
         List<R2Item> all = new ArrayList<>();
-        List<String> names = new ArrayList<>();
-        for (R2Item bucket : buckets) {
-            if (!bucket.isDisk()) continue;
-            names.add(bucket.getName());
-            collectBucket(client, bucket.getName(), prefix, all);
-        }
-        return new ScanResult(names, all);
+        if (bucket != null && !bucket.isEmpty()) collectBucket(client, bucket, prefix, all);
+        return new ScanResult(names, bucket == null ? "" : bucket, all);
     }
+
+    private List<String> listBucketNames(R2Client client) {
+        List<String> names = new ArrayList<>();
+        for (R2Item bucket : client.listBuckets()) {
+            if (bucket.isDisk()) names.add(bucket.getName());
+        }
+        return names;
+    }
+
+    private static String first(List<String> names) { return names.isEmpty() ? "" : names.get(0); }
 
     private void collectBucket(R2Client client, String bucket, String prefix, List<R2Item> all) {
         String token = "";
@@ -110,11 +118,15 @@ public final class RadioConfigActivity extends Activity {
 
     private static final class ScanResult {
         final List<String> buckets;
+        final String scannedBucket;
         final List<R2Item> items;
-        ScanResult(List<String> buckets, List<R2Item> items) { this.buckets = buckets; this.items = items; }
+        ScanResult(List<String> buckets, String scannedBucket, List<R2Item> items) {
+            this.buckets = buckets; this.scannedBucket = scannedBucket; this.items = items;
+        }
     }
 
     private void applyScan(ScanResult result) {
+        scannedBucket = result.scannedBucket;
         mp3Items.clear();
         mp4Items.clear();
         for (R2Item item : result.items) {
@@ -122,9 +134,10 @@ public final class RadioConfigActivity extends Activity {
             else if (item.getKey().endsWith(".mp4")) mp4Items.add(item);
         }
         setSpinner(R.id.spBucket, result.buckets);
+        selectSpinnerValue(R.id.spBucket, scannedBucket);
         buildAudioList();
         fillVideoSpinners();
-        setStatus("扫描完成：mp3=" + mp3Items.size() + " mp4=" + mp4Items.size());
+        setStatus("扫描完成 bucket=" + scannedBucket + "，mp3=" + mp3Items.size() + " mp4=" + mp4Items.size());
     }
 
     private void buildAudioList() {
@@ -135,9 +148,7 @@ public final class RadioConfigActivity extends Activity {
             CheckBox cb = new CheckBox(this);
             cb.setText(item.getKey() + " (" + item.getSizeBytes() + "B)");
             cb.setTag(item);
-            boolean inRemote = existing.contains(item.getKey());
-            cb.setChecked(inRemote);
-            if (inRemote) cb.setEnabled(false);
+            cb.setChecked(existing.contains(item.getKey()));
             list.addView(cb);
         }
     }
@@ -165,18 +176,27 @@ public final class RadioConfigActivity extends Activity {
         sp.setAdapter(adapter);
     }
 
+    private void selectSpinnerValue(int id, String value) {
+        Spinner sp = findViewById(id);
+        ArrayAdapter adapter = (ArrayAdapter) sp.getAdapter();
+        if (adapter == null || value == null) return;
+        int pos = adapter.getPosition(value);
+        if (pos >= 0) sp.setSelection(pos);
+    }
+
     private void generatePreview() {
         if (!requireCredentials()) return;
         saveLocalInputs();
         final String token = text(R.id.etGhToken);
+        final String bucket = selectedBucket();
         setStatus("正在生成预览...");
-        BackgroundExecutor.run(() -> doPreview(token), result -> showPreview(result), e -> showError(e));
+        BackgroundExecutor.run(() -> doPreview(token, bucket), result -> showPreview(result), e -> showError(e));
     }
 
-    private RadioJsonGenerator.Result doPreview(String token) throws Exception {
+    private RadioJsonGenerator.Result doPreview(String token, String bucket) throws Exception {
         ensureRemoteLoaded(token);
+        if (bucket == null || bucket.isEmpty()) throw new IllegalArgumentException("请先扫描并选择桶");
         R2RangeReader range = new R2RangeReader(credentials);
-        String bucket = selectedBucket();
         R2MediaMetaReader reader = new R2MediaMetaReader((key, start, end) -> range.read(bucket, key, start, end));
         List<PlaylistItem> playlist = collectPlaylist(reader);
         long mainEnd = resolveMainEnd(reader);
@@ -229,8 +249,7 @@ public final class RadioConfigActivity extends Activity {
 
     private void showPreview(RadioJsonGenerator.Result result) {
         lastJson = result.getJson();
-        TextView tv = findViewById(R.id.tvPreview);
-        tv.setText(result.getJson());
+        ((TextView) findViewById(R.id.tvPreview)).setText(result.getJson());
         StringBuilder sb = new StringBuilder();
         sb.append("预览已生成 version=").append(result.getNextVersion());
         if (!result.getAnomalies().isEmpty()) sb.append("\n异常: ").append(result.getAnomalies());
@@ -295,11 +314,7 @@ public final class RadioConfigActivity extends Activity {
         final String token = text(R.id.etGhToken);
         BackgroundExecutor.run(() -> new GitHubJsonClient(new JdkHttpTransport(), "DTxiaweibing/shrimp-music")
                         .load("list.json", "main", token, System.currentTimeMillis() / 1000L),
-                state -> {
-                    remoteState = state;
-                    lastSha = state.getSha();
-                    setStatus("远端已加载 version=" + state.getVersion());
-                },
+                state -> { remoteState = state; lastSha = state.getSha(); setStatus("远端已加载 version=" + state.getVersion()); },
                 e -> setStatus("未加载远端: " + safeMsg(e)));
     }
 
@@ -339,7 +354,8 @@ public final class RadioConfigActivity extends Activity {
     private String selectedBucket() {
         Spinner sp = findViewById(R.id.spBucket);
         Object v = sp.getSelectedItem();
-        return v == null ? "" : String.valueOf(v);
+        String s = v == null ? "" : String.valueOf(v);
+        return s.isEmpty() ? scannedBucket : s;
     }
 
     private String selected(int spinnerId) {

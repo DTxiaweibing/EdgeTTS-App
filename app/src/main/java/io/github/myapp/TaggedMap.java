@@ -101,6 +101,22 @@ public final class TaggedMap {
         }
     }
 
+    /**
+     * 删除 mp3 旁边的 .ttsmap 伴生文件（隐藏式 + 旧格式）。
+     * 复用同一个缓存文件名时用它清掉上一份音频残留的映射表。
+     */
+    public static void deleteSidecars(String mp3Path) {
+        if (mp3Path == null) return;
+        try {
+            File hidden = hiddenSidecarPath(mp3Path);
+            if (hidden != null && hidden.exists()) hidden.delete();
+        } catch (Throwable ignored) {}
+        try {
+            File legacy = new File(mp3Path + ".ttsmap");
+            if (legacy.exists()) legacy.delete();
+        } catch (Throwable ignored) {}
+    }
+
     /** mp3 里是否已经嵌了映射表。 */
     public static boolean hasEmbeddedMap(String mp3Path) {
         if (mp3Path == null) return false;

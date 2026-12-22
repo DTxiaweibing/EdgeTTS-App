@@ -3292,7 +3292,9 @@ public class MainActivity extends Activity {
                         try {
                             if (old.audioFile != null
                                 && !workPath.equals(old.audioFile.getAbsolutePath())) {
+                                String oldPath = old.audioFile.getAbsolutePath();
                                 old.audioFile.delete();
+                                TaggedMap.deleteSidecars(oldPath);
                             }
                         } catch (Exception ignored) {}
                     }
@@ -3300,13 +3302,17 @@ public class MainActivity extends Activity {
                     if (mergedAudioFile != null) {
                         try {
                             if (!workPath.equals(mergedAudioFile.getAbsolutePath())) {
+                                String oldPath = mergedAudioFile.getAbsolutePath();
                                 mergedAudioFile.delete();
+                                TaggedMap.deleteSidecars(oldPath);
                             }
                         } catch (Exception ignored) {}
                     }
                     mergedAudioFile = null;
                     mixedAudioData = null;
                     work.delete();
+                    // 屏蔽缓存副本旁边的旧映射表：否则换一首歌后仍会读到上一首的歌词
+                    TaggedMap.deleteSidecars(workPath);
                     FileInputStream fis = new FileInputStream(src);
                     FileOutputStream fos = new FileOutputStream(work);
                     byte[] buf = new byte[65536];
@@ -6370,7 +6376,12 @@ public class MainActivity extends Activity {
                         showToastLong("加工失败：" + t.getMessage());
                     }});
                 } finally {
-                    try { if (out != null && out.exists()) out.delete(); } catch (Throwable ignored) {}
+                    try {
+                        if (out != null) {
+                            TaggedMap.deleteSidecars(out.getAbsolutePath());
+                            if (out.exists()) out.delete();
+                        }
+                    } catch (Throwable ignored) {}
                     try { if (mixed != null && mixed.exists()) mixed.delete(); } catch (Throwable ignored) {}
                 }
             }
@@ -6536,13 +6547,21 @@ public class MainActivity extends Activity {
         loadedSourcePath = null;
         for (Chunk c : chunks) {
             if (c.audioFile != null) {
-                try { c.audioFile.delete(); } catch (Exception ignored) {}
+                try {
+                    String p = c.audioFile.getAbsolutePath();
+                    c.audioFile.delete();
+                    TaggedMap.deleteSidecars(p);
+                } catch (Exception ignored) {}
             }
         }
         chunks.clear();
         failedSegments.clear();
         if (mergedAudioFile != null) {
-            try { mergedAudioFile.delete(); } catch (Exception ignored) {}
+            try {
+                String p = mergedAudioFile.getAbsolutePath();
+                mergedAudioFile.delete();
+                TaggedMap.deleteSidecars(p);
+            } catch (Exception ignored) {}
         }
         mergedAudioFile = null;
         mixedAudioData = null;

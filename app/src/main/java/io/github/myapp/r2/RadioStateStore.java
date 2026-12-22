@@ -9,6 +9,7 @@ import com.alibaba.fastjson.JSONObject;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 public final class RadioStateStore {
 
@@ -16,6 +17,7 @@ public final class RadioStateStore {
     private static final String KEY_TOKEN = "github_token";
     private static final String KEY_DOMAIN = "public_domain";
     private static final String KEY_STATE = "remote_state";
+    private static final String KEY_FORM_PREFIX = "form.";
 
     private final SharedPreferences prefs;
 
@@ -56,6 +58,20 @@ public final class RadioStateStore {
         o.put("sha", state.getSha());
         o.put("playlist", toArray(state.getPlaylist()));
         prefs.edit().putString(KEY_STATE, o.toJSONString()).apply();
+    }
+
+    /** 一次写入配置页的所有草稿字段（key 不带前缀）。 */
+    public void saveForm(Map<String, String> values) {
+        SharedPreferences.Editor editor = prefs.edit();
+        for (Map.Entry<String, String> entry : values.entrySet()) {
+            editor.putString(KEY_FORM_PREFIX + entry.getKey(), entry.getValue() == null ? "" : entry.getValue());
+        }
+        editor.apply();
+    }
+
+    /** 读取草稿字段；没有保存过时返回 defaultValue（可为 null 用于区分“未保存”）。 */
+    public String loadFormValue(String key, String defaultValue) {
+        return prefs.getString(KEY_FORM_PREFIX + key, defaultValue);
     }
 
     private static List<PlaylistItem> parsePlaylist(JSONArray arr) {

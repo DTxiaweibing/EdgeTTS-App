@@ -43,8 +43,14 @@ public final class RadioJsonGenerator {
 
     private static void validate(RadioConfig config) {
         if (config == null) throw new IllegalArgumentException("config is null");
+        if (config.getMarqueeStartSec() <= 0) {
+            throw new IllegalArgumentException("跑马灯开始时间不能为空");
+        }
         if (config.getMarqueeStartSec() > config.getMainStartSec()) {
-            throw new IllegalArgumentException("marqueeStart must be <= mainStart");
+            throw new IllegalArgumentException("跑马灯开始时间不能晚于正片开始时间");
+        }
+        if (config.getWarmupLeadSeconds() < 0) {
+            throw new IllegalArgumentException("暖场提前秒数不能小于 0");
         }
         if (config.getIntervalMin() < 1) {
             throw new IllegalArgumentException("interval_min must be >= 1");

@@ -34,6 +34,11 @@ public final class RadioConfigActivity extends Activity {
     private String scannedBucket = "";
     private String mainEndNote = "";
     private String autoSessionId = "";
+    private String savedBucket = "";
+    private String savedWarmupVideo = "";
+    private String savedMainVideo = "";
+    private String savedCooldownVideo = "";
+    private long resolvedMainEnd = 0L;
     private final List<R2Item> mp3Items = new ArrayList<>();
     private final List<R2Item> mp4Items = new ArrayList<>();
 
@@ -53,11 +58,18 @@ public final class RadioConfigActivity extends Activity {
         findViewById(R.id.btnUpload).setOnClickListener(v -> upload());
         findViewById(R.id.btnPickMarquee).setOnClickListener(v -> pickTime((EditText) findViewById(R.id.etMarqueeStart)));
         findViewById(R.id.btnPickMainStart).setOnClickListener(v -> pickTime((EditText) findViewById(R.id.etMainStart)));
+        findViewById(R.id.btnPickMainEnd).setOnClickListener(v -> pickTime((EditText) findViewById(R.id.etMainEnd)));
     }
 
     private void loadSaved() {
         setText(R.id.etGhToken, store.loadToken());
         setText(R.id.etPublicDomain, store.loadPublicDomain());
+        RadioForm.restore(this, store);
+        savedBucket = RadioForm.savedValue(store, "bucket");
+        savedWarmupVideo = RadioForm.savedValue(store, "warmup_video");
+        savedMainVideo = RadioForm.savedValue(store, "main_video");
+        savedCooldownVideo = RadioForm.savedValue(store, "cooldown_video");
+        autoSessionId = RadioForm.savedValue(store, "auto_session_id");
         remoteState = store.loadState();
         if (remoteState != null) {
             lastSha = remoteState.getSha();
@@ -66,6 +78,12 @@ public final class RadioConfigActivity extends Activity {
             loadRemoteState();
         }
         autoFillSession();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        saveLocalInputs();
     }
 
     private void ensureCredentials() {
@@ -137,7 +155,8 @@ public final class RadioConfigActivity extends Activity {
             else if (item.getKey().endsWith(".mp4")) mp4Items.add(item);
         }
         setSpinner(R.id.spBucket, result.buckets);
-        selectSpinnerValue(R.id.spBucket, scannedBucket);
+        String wantedBucket = result.buckets.contains(savedBucket) ? savedBucket : scannedBucket;
+        selectSpinnerValue(R.id.spBucket, wantedBucket);
         buildAudioList();
         fillVideoSpinners();
         setStatus("扫描完成 bucket=" + scannedBucket + "，mp3=" + mp3Items.size() + " mp4=" + mp4Items.size());
@@ -170,6 +189,9 @@ public final class RadioConfigActivity extends Activity {
         setSpinner(R.id.spWarmupVideo, names);
         setSpinner(R.id.spMainVideo, names);
         setSpinner(R.id.spCooldownVideo, names);
+        selectSpinnerValue(R.id.spWarmupVideo, savedWarmupVideo);
+        selectSpinnerValue(R.id.spMainVideo, savedMainVideo);
+        selectSpinnerValue(R.id.spCooldownVideo, savedCooldownVideo);
     }
 
     private void setSpinner(int id, List<String> names) {
@@ -254,11 +276,12 @@ public final class RadioConfigActivity extends Activity {
     }
 
     private long resolveMainEnd(R2MediaMetaReader reader) {
-        long mainStart = parseLong(text(R.id.etMainStart));
+        long mainStart = TimeFields.get(this, R.id.etMainStart);
         CheckBox auto = findViewById(R.id.cbAutoMainEnd);
         if (!auto.isChecked()) {
             mainEndNote = "main_end 为手动填写";
-            return parseLong(text(R.id.etMainEnd));
+            resolvedMainEnd = TimeFields.get(this, R.id.etMainEnd);
+            return resolvedMainEnd;
         }
         String mainVideo = selected(R.id.spMainVideo);
         R2Item item = findMp4(mainVideo);
@@ -270,7 +293,8 @@ public final class RadioConfigActivity extends Activity {
         if (seconds > 6L * 3600L) {
             mainEndNote += "，⚠ 超过 6 小时，请核对是否选错视频或视频未做 faststart";
         }
-        return mainStart + seconds;
+        resolvedMainEnd = mainStart + seconds;
+        return resolvedMainEnd;
     }
 
     private static String formatHms(long seconds) {
@@ -279,15 +303,19 @@ public final class RadioConfigActivity extends Activity {
 
     private RadioConfig buildConfig(List<PlaylistItem> playlist, long mainEnd) {
         return new RadioConfig(text(R.id.etPublicDomain), text(R.id.etMarqueeText),
-                parseLong(text(R.id.etMarqueeStart)), parseInt(text(R.id.etIntervalMin)),
+                TimeFields.get(this, R.id.etMarqueeStart), parseInt(text(R.id.etIntervalMin)),
                 parseInt(text(R.id.etIntervalMax)), resolveSessionId(), text(R.id.etSessionTitle),
-                parseLong(text(R.id.etMainStart)), mainEnd, parseInt(text(R.id.etWarmupLead)),
+                TimeFields.get(this, R.id.etMainStart), mainEnd, parseInt(text(R.id.etWarmupLead)),
                 playlist, selected(R.id.spWarmupVideo), selected(R.id.spMainVideo), selected(R.id.spCooldownVideo));
     }
 
     private void showPreview(RadioJsonGenerator.Result result) {
         autoFillSession();
         lastJson = result.getJson();
+        if (resolvedMainEnd > 0 && ((CheckBox) findViewById(R.id.cbAutoMainEnd)).isChecked()) {
+            TimeFields.set(this, R.id.etMainEnd, resolvedMainEnd);
+        }
+        saveLocalInputs();
         ((TextView) findViewById(R.id.tvPreview)).setText(result.getJson());
         StringBuilder sb = new StringBuilder();
         sb.append("预览已生成 version=").append(result.getNextVersion());
@@ -374,7 +402,7 @@ public final class RadioConfigActivity extends Activity {
             c.set(Calendar.YEAR, y); c.set(Calendar.MONTH, m); c.set(Calendar.DAY_OF_MONTH, d);
             new TimePickerDialog(this, (TimePicker tp, int h, int min) -> {
                 c.set(Calendar.HOUR_OF_DAY, h); c.set(Calendar.MINUTE, min); c.set(Calendar.SECOND, 0);
-                target.setText(String.valueOf(c.getTimeInMillis() / 1000L));
+                TimeFields.set(this, target.getId(), c.getTimeInMillis() / 1000L);
             }, c.get(Calendar.HOUR_OF_DAY), c.get(Calendar.MINUTE), true).show();
         }, c.get(Calendar.YEAR), c.get(Calendar.MONTH), c.get(Calendar.DAY_OF_MONTH)).show();
     }
@@ -382,6 +410,7 @@ public final class RadioConfigActivity extends Activity {
     private void saveLocalInputs() {
         store.saveToken(text(R.id.etGhToken));
         store.savePublicDomain(text(R.id.etPublicDomain));
+        RadioForm.save(this, store, autoSessionId, selectedBucket());
     }
 
     private boolean requireCredentials() {
@@ -400,7 +429,8 @@ public final class RadioConfigActivity extends Activity {
         Spinner sp = findViewById(R.id.spBucket);
         Object v = sp.getSelectedItem();
         String s = v == null ? "" : String.valueOf(v);
-        return s.isEmpty() ? scannedBucket : s;
+        if (!s.isEmpty()) return s;
+        return savedBucket.isEmpty() ? scannedBucket : savedBucket;
     }
 
     private String selected(int spinnerId) {
@@ -423,6 +453,5 @@ public final class RadioConfigActivity extends Activity {
     private void setStatus(String msg) { ((TextView) findViewById(R.id.tvStatus)).setText(msg == null ? "" : msg); }
     private void showError(Exception e) { setStatus("失败: " + safeMsg(e)); }
     private static String safeMsg(Exception e) { return e == null || e.getMessage() == null ? "未知错误" : e.getMessage(); }
-    private static long parseLong(String s) { try { return Long.parseLong(s.trim()); } catch (Exception e) { return 0L; } }
     private static int parseInt(String s) { try { return Integer.parseInt(s.trim()); } catch (Exception e) { return 0; } }
 }

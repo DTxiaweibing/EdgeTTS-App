@@ -50,6 +50,15 @@
         <item name="android:paddingBottom">2dp</item>
     </style>
 
+    <!-- 时间输入框下面的小字：显示真正写进 JSON 的秒级时间戳 -->
+    <style name="RadioHint">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:textSize">11sp</item>
+        <item name="android:textColor">@color/textSub</item>
+        <item name="android:paddingBottom">4dp</item>
+    </style>
+
     <style name="MetaInput">
         <item name="android:layout_width">match_parent</item>
         <item name="android:layout_height">34dp</item>

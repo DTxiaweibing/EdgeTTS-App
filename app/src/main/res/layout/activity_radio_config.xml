@@ -68,7 +68,7 @@
             android:hint="滚动显示的文字"
             android:inputType="text" />
 
-        <TextView style="@style/RadioLabel" android:text="⑥ 跑马灯开始时间（秒级时间戳）" />
+        <TextView style="@style/RadioLabel" android:text="⑥ 跑马灯开始时间（上面填可读时间，下面小字是写进 JSON 的时间戳）" />
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -79,8 +79,8 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:hint="点右侧选时间"
-                android:inputType="number" />
+                android:hint="点右侧选时间，例如 2026-12-22 13:41:00"
+                android:inputType="text" />
 
             <Button
                 android:id="@+id/btnPickMarquee"
@@ -88,6 +88,10 @@
                 android:layout_height="wrap_content"
                 android:text="选时间" />
         </LinearLayout>
+        <TextView
+            android:id="@+id/tvMarqueeStartTs"
+            style="@style/RadioHint"
+            android:text="时间戳：未选择" />
 
         <TextView style="@style/RadioLabel" android:text="⑦ 跑马灯间隔分钟（min / max，一般 1 / 1；填 60 表示 1 小时一次）" />
         <LinearLayout
@@ -130,7 +134,7 @@
             android:hint="例如 欢迎来到直播间"
             android:inputType="text" />
 
-        <TextView style="@style/RadioLabel" android:text="⑩ 正片开始时间 main_start（秒级时间戳）" />
+        <TextView style="@style/RadioLabel" android:text="⑩ 正片开始时间 main_start（点右侧选时间，下面小字是时间戳）" />
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -141,8 +145,8 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:hint="点右侧选时间"
-                android:inputType="number" />
+                android:hint="点右侧选时间，例如 2026-12-24 20:00:00"
+                android:inputType="text" />
 
             <Button
                 android:id="@+id/btnPickMainStart"
@@ -150,6 +154,10 @@
                 android:layout_height="wrap_content"
                 android:text="选时间" />
         </LinearLayout>
+        <TextView
+            android:id="@+id/tvMainStartTs"
+            style="@style/RadioHint"
+            android:text="时间戳：未选择" />
 
         <TextView style="@style/RadioLabel" android:text="⑪ 暖场提前秒数（warmup_start = main_start - 此值）" />
         <EditText
@@ -222,7 +230,7 @@
                 android:layout_weight="1" />
         </LinearLayout>
 
-        <TextView style="@style/RadioLabel" android:text="⑮ 正片结束时间 main_end（勾选自动=主视频时长）" />
+        <TextView style="@style/RadioLabel" android:text="⑮ 正片结束时间 main_end（勾选自动=主视频时长；取消自动后可选时间）" />
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -240,9 +248,19 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:hint="取消自动后手填结束时间戳"
-                android:inputType="number" />
+                android:hint="取消自动后选时间"
+                android:inputType="text" />
+
+            <Button
+                android:id="@+id/btnPickMainEnd"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="选时间" />
         </LinearLayout>
+        <TextView
+            android:id="@+id/tvMainEndTs"
+            style="@style/RadioHint"
+            android:text="时间戳：自动" />
 
         <TextView style="@style/RadioLabel" android:text="⑯ 轮播音频（勾选加入；已在线上的会预勾选，取消也不会删掉旧条目）" />
         <LinearLayout

@@ -114,6 +114,15 @@ public class RadioJsonGeneratorTest {
                 Arrays.asList(new PlaylistItem("a.mp3", 1, 1)), "w.mp4", "m.mp4", "c.mp4"), prev);
     }
 
+    @Test
+    public void rejectsMissingMarqueeStartOrNegativeWarmupLead() {
+        RemoteConfigState prev = new RemoteConfigState(1, 100L, "sha", Arrays.<PlaylistItem>asList());
+        assertIllegal(new RadioConfig("d", "t", 0L, 1, 1, "id", "标题", 200L, 300L, 1800,
+                Arrays.asList(new PlaylistItem("a.mp3", 1, 1)), "w.mp4", "m.mp4", "c.mp4"), prev);
+        assertIllegal(new RadioConfig("d", "t", 100L, 1, 1, "id", "标题", 200L, 300L, -1,
+                Arrays.asList(new PlaylistItem("a.mp3", 1, 1)), "w.mp4", "m.mp4", "c.mp4"), prev);
+    }
+
     private void assertIllegal(RadioConfig cfg, RemoteConfigState prev) {
         try {
             RadioJsonGenerator.build(cfg, prev, 999L);

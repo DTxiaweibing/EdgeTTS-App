@@ -64,6 +64,7 @@ public final class RadioConfigActivity extends Activity {
         } else {
             loadRemoteState();
         }
+        autoFillSession();
     }
 
     private void ensureCredentials() {
@@ -185,8 +186,20 @@ public final class RadioConfigActivity extends Activity {
         if (pos >= 0) sp.setSelection(pos);
     }
 
+    private void autoFillSession() {
+        int nextVersion = (remoteState == null ? 0 : remoteState.getVersion()) + 1;
+        if (text(R.id.etSessionId).isEmpty()) {
+            setText(R.id.etSessionId, "welcome-flow-" + nextVersion);
+        }
+        if (text(R.id.etSessionTitle).isEmpty()) {
+            String marquee = text(R.id.etMarqueeText);
+            setText(R.id.etSessionTitle, marquee.isEmpty() ? "欢迎来到直播间" : marquee);
+        }
+    }
+
     private void generatePreview() {
         if (!requireCredentials()) return;
+        autoFillSession();
         saveLocalInputs();
         final String token = text(R.id.etGhToken);
         final String bucket = selectedBucket();
@@ -328,7 +341,12 @@ public final class RadioConfigActivity extends Activity {
         final String token = text(R.id.etGhToken);
         BackgroundExecutor.run(() -> new GitHubJsonClient(new JdkHttpTransport(), "DTxiaweibing/shrimp-music")
                         .load("list.json", "main", token, System.currentTimeMillis() / 1000L),
-                state -> { remoteState = state; lastSha = state.getSha(); setStatus("远端已加载 version=" + state.getVersion()); },
+                state -> {
+                    remoteState = state;
+                    lastSha = state.getSha();
+                    autoFillSession();
+                    setStatus("远端已加载 version=" + state.getVersion());
+                },
                 e -> setStatus("未加载远端: " + safeMsg(e)));
     }
 

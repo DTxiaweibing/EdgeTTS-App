@@ -114,7 +114,7 @@
                 android:text="1" />
         </LinearLayout>
 
-        <TextView style="@style/RadioLabel" android:text="⑧ 节目编号 sessions[].id（必填，建议每次唯一）" />
+        <TextView style="@style/RadioLabel" android:text="⑧ 节目编号 sessions[].id（一场一个编号，留空自动生成 welcome-flow-版本号）" />
         <EditText
             android:id="@+id/etSessionId"
             android:layout_width="match_parent"
@@ -122,7 +122,7 @@
             android:hint="例如 welcome-flow-33"
             android:inputType="text" />
 
-        <TextView style="@style/RadioLabel" android:text="⑨ 节目标题 sessions[].title（必填）" />
+        <TextView style="@style/RadioLabel" android:text="⑨ 节目标题 sessions[].title（随便写，直播间的名字）" />
         <EditText
             android:id="@+id/etSessionTitle"
             android:layout_width="match_parent"
@@ -160,23 +160,67 @@
             android:inputType="number"
             android:text="1800" />
 
-        <TextView style="@style/RadioLabel" android:text="⑫ 暖场视频 warmup_video（.mp4）" />
-        <Spinner
-            android:id="@+id/spWarmupVideo"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content" />
+        <TextView style="@style/RadioLabel" android:text="⑫ 视频选择（左边名称，点右边箭头选）" />
 
-        <TextView style="@style/RadioLabel" android:text="⑬ 主视频 main_video（.mp4）" />
-        <Spinner
-            android:id="@+id/spMainVideo"
+        <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="wrap_content" />
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
 
-        <TextView style="@style/RadioLabel" android:text="⑭ 散场视频 cooldown_video（.mp4）" />
-        <Spinner
-            android:id="@+id/spCooldownVideo"
+            <TextView
+                android:layout_width="80dp"
+                android:layout_height="wrap_content"
+                android:text="暖场视频"
+                android:textColor="@color/textMain"
+                android:textSize="13sp" />
+
+            <Spinner
+                android:id="@+id/spWarmupVideo"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1" />
+        </LinearLayout>
+
+        <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="wrap_content" />
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="80dp"
+                android:layout_height="wrap_content"
+                android:text="主视频"
+                android:textColor="@color/textMain"
+                android:textSize="13sp" />
+
+            <Spinner
+                android:id="@+id/spMainVideo"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="80dp"
+                android:layout_height="wrap_content"
+                android:text="散场视频"
+                android:textColor="@color/textMain"
+                android:textSize="13sp" />
+
+            <Spinner
+                android:id="@+id/spCooldownVideo"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1" />
+        </LinearLayout>
 
         <TextView style="@style/RadioLabel" android:text="⑮ 正片结束时间 main_end（勾选自动=主视频时长）" />
         <LinearLayout

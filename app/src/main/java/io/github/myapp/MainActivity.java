@@ -6485,6 +6485,8 @@ public class MainActivity extends Activity {
         if (uiBusy || playerState != PlayerState.IDLE) {
             stopAll();
         }
+        final String oldBaseName = importedBaseName;
+        final String textNow = showingLostPlaceholder ? "" : etInput.getText().toString();
         clearImportedAudioState();
         loadedSourcePath = null;
         for (Chunk c : chunks) {
@@ -6513,6 +6515,19 @@ public class MainActivity extends Activity {
                 .remove(K_IMPORT_NAME)
                 .remove(K_IMPORT_HASH)
                 .apply();
+        } catch (Throwable ignored) {}
+        // 文本指纹映射表里也可能记着这份 MP3 的名字，生成时会撞上同名旧文件，一并移除
+        try {
+            if (oldBaseName != null && textNow != null && textNow.trim().length() > 0) {
+                String key = importKeyOf(textNow);
+                if (key != null) {
+                    SharedPreferences sp = getSharedPreferences(PREFS_IMPORT_MAP, MODE_PRIVATE);
+                    if (oldBaseName.equals(sp.getString(key, null))) {
+                        sp.edit().remove(key).apply();
+                        log("INFO", "已移除导入 MP3 的标题映射：" + oldBaseName);
+                    }
+                }
+            }
         } catch (Throwable ignored) {}
         // 歌曲信息来自导入的 MP3，清掉避免写进新生成的音频
         try {

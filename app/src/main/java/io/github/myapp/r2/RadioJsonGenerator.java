@@ -46,8 +46,31 @@ public final class RadioJsonGenerator {
         if (config.getMarqueeStartSec() > config.getMainStartSec()) {
             throw new IllegalArgumentException("marqueeStart must be <= mainStart");
         }
+        if (config.getIntervalMin() < 1) {
+            throw new IllegalArgumentException("interval_min must be >= 1");
+        }
         if (config.getIntervalMin() > config.getIntervalMax()) {
             throw new IllegalArgumentException("interval_min must be <= interval_max");
+        }
+        requireText(config.getSessionId(), "节目编号 id 不能为空");
+        requireText(config.getSessionTitle(), "节目标题不能为空");
+        requireText(config.getMainVideoKey(), "主视频不能为空");
+        requireText(config.getWarmupVideoKey(), "暖场视频不能为空");
+        requireText(config.getCooldownVideoKey(), "冷却视频不能为空");
+        if (config.getMainStartSec() <= 0) {
+            throw new IllegalArgumentException("正片开始时间不能为空");
+        }
+        if (config.getMainEndSec() <= config.getMainStartSec()) {
+            throw new IllegalArgumentException("正片结束时间必须大于开始时间");
+        }
+        if (config.getPlaylist().isEmpty()) {
+            throw new IllegalArgumentException("轮播音频至少勾选一个");
+        }
+    }
+
+    private static void requireText(String value, String message) {
+        if (value == null || value.trim().isEmpty()) {
+            throw new IllegalArgumentException(message);
         }
     }
 

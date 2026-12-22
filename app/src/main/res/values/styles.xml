@@ -40,6 +40,16 @@
         <item name="android:paddingBottom">1dp</item>
     </style>
 
+    <!-- 生成直播配置页的字段标签：输入框有值时 hint 会消失，必须靠标签说明 -->
+    <style name="RadioLabel">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:textSize">13sp</item>
+        <item name="android:textColor">@color/textSub</item>
+        <item name="android:paddingTop">10dp</item>
+        <item name="android:paddingBottom">2dp</item>
+    </style>
+
     <style name="MetaInput">
         <item name="android:layout_width">match_parent</item>
         <item name="android:layout_height">34dp</item>

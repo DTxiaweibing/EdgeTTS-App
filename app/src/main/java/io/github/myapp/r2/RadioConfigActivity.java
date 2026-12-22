@@ -32,6 +32,7 @@ public final class RadioConfigActivity extends Activity {
     private String lastJson;
     private String lastSha;
     private String scannedBucket = "";
+    private String mainEndNote = "";
     private final List<R2Item> mp3Items = new ArrayList<>();
     private final List<R2Item> mp4Items = new ArrayList<>();
 
@@ -230,13 +231,25 @@ public final class RadioConfigActivity extends Activity {
     private long resolveMainEnd(R2MediaMetaReader reader) {
         long mainStart = parseLong(text(R.id.etMainStart));
         CheckBox auto = findViewById(R.id.cbAutoMainEnd);
-        if (!auto.isChecked()) return parseLong(text(R.id.etMainEnd));
+        if (!auto.isChecked()) {
+            mainEndNote = "main_end 为手动填写";
+            return parseLong(text(R.id.etMainEnd));
+        }
         String mainVideo = selected(R.id.spMainVideo);
         R2Item item = findMp4(mainVideo);
         if (item == null) throw new IllegalArgumentException("请选择主视频以自动获取时长");
         MediaMeta meta = reader.readMp4(item.getKey(), item.getSizeBytes());
         if (meta.getDurationMs() <= 0) throw new IllegalArgumentException("无法读取主视频时长: " + mainVideo);
-        return mainStart + (meta.getDurationMs() / 1000L);
+        long seconds = meta.getDurationMs() / 1000L;
+        mainEndNote = "主视频 " + mainVideo + " 时长 " + formatHms(seconds) + "（" + seconds + " 秒）";
+        if (seconds > 6L * 3600L) {
+            mainEndNote += "，⚠ 超过 6 小时，请核对是否选错视频或视频未做 faststart";
+        }
+        return mainStart + seconds;
+    }
+
+    private static String formatHms(long seconds) {
+        return (seconds / 3600L) + " 小时 " + ((seconds % 3600L) / 60L) + " 分 " + (seconds % 60L) + " 秒";
     }
 
     private RadioConfig buildConfig(List<PlaylistItem> playlist, long mainEnd) {
@@ -252,6 +265,7 @@ public final class RadioConfigActivity extends Activity {
         ((TextView) findViewById(R.id.tvPreview)).setText(result.getJson());
         StringBuilder sb = new StringBuilder();
         sb.append("预览已生成 version=").append(result.getNextVersion());
+        if (!mainEndNote.isEmpty()) sb.append("\n").append(mainEndNote);
         if (!result.getAnomalies().isEmpty()) sb.append("\n异常: ").append(result.getAnomalies());
         setStatus(sb.toString());
     }

@@ -2812,6 +2812,14 @@ public class MainActivity extends Activity {
                 tvCount.setText(t.length() + " 字");
                 audioSourceText = t;
                 hasExactWordMap = ok;
+                // 歌词填进当前播放分段，保证朗读高亮能对得上
+                if (!chunks.isEmpty()) chunks.get(0).text = t;
+                // 把文档身份切回这份音频（无歌词分支之前清空过）
+                String idPath = loadedSourcePath != null ? loadedSourcePath : work.getAbsolutePath();
+                adoptDocumentIdentity(idPath, t);
+                // 云端补下的歌词不是文件自带原文：置空后点生成会走“重建标签”流程，
+                // 把歌词真正写进新文件，而不是只补时长
+                importedOriginalText = null;
                 tvStatus.setText("已从云端恢复 ✓  " + t.length() + " 字，高亮精确对齐");
                 showToast("已从云端下载映射表");
                 log("INFO", "已从云端恢复原文：" + t.length() + " 字，"
@@ -3352,6 +3360,21 @@ public class MainActivity extends Activity {
                     } catch (Throwable t) {
                         log("WARN", "读导入音频映射表失败：" + t.getMessage());
                     }
+                    // 旧版产物可能只有下载目录里的 .ttsmap 伴生文件，缓存副本旁边没有，
+                    // 回退到源文件路径找一次，保证本地歌词能被导入
+                    if ((!mapOk || origText[0] == null || origText[0].length() == 0)
+                        && sourcePath != null && !sourcePath.equals(workPath)) {
+                        try {
+                            File realMap = findExistingMapFile(sourcePath);
+                            if (realMap != null && realMap.exists() && realMap.length() > 0) {
+                                log("INFO", "缓存副本无映射表，改读源文件伴生映射表："
+                                    + realMap.getAbsolutePath());
+                                mapOk = loadWordMap(sourcePath, origText);
+                            }
+                        } catch (Throwable t) {
+                            log("WARN", "读源文件伴生映射表失败：" + t.getMessage());
+                        }
+                    }
                     if (mapOk && origText[0] != null && origText[0].length() > 0) {
                         lyrics = origText[0];
                         hasExactWordMap = true;
@@ -3362,7 +3385,12 @@ public class MainActivity extends Activity {
                         hasExactWordMap = false;
                     }
                     loadedUsltLyrics = (tags != null && tags.usltText != null) ? tags.usltText : null;
-                    importedOriginalText = lyrics;
+                    // 只有歌词确实来自文件内嵌标签时才记为“自带原文”；
+                    // 来自旧版 .ttsmap 伴生文件的歌词，生成时会重新写进新文件
+                    boolean lyricsFromTags = tags != null
+                        && ((tags.mapData != null && tags.mapData.trim().length() > 0)
+                            || tags.usltText != null);
+                    importedOriginalText = lyricsFromTags ? lyrics : null;
                     importedExactMap = (tags != null && tags.mapData != null
                         && tags.mapData.trim().length() > 0);
                     final String importedLyrics = lyrics;
@@ -3387,14 +3415,16 @@ public class MainActivity extends Activity {
                                 audioSourceText = importedLyrics;
                                 adoptDocumentIdentity(sourcePath, importedLyrics);
                             } else {
-                                // 没有歌词：清空文本框，生成时只写歌曲信息
+                                // 本地没有歌词：清空文本框并显示「从网上下载」占位提示，
+                                // 点一下即可用音频指纹到云端拉回歌词（恢复以前的行为）
                                 restoringSession = true;
                                 etInput.setText("");
                                 restoringSession = false;
                                 tvCount.setText("0 字");
-                                audioSourceText = "";
+                                audioSourceText = null;
                                 importedFileName = null;
                                 importedTextSnapshot = null;
+                                showTextLostPlaceholder();
                             }
                             // 显示文件自带封面（可修改，不再锁定）
                             if (coverPanel != null) {
@@ -3410,9 +3440,11 @@ public class MainActivity extends Activity {
                             coverLockedTextHash = null;
                             updateUiState(false);
                             tvStatus.setText("已导入：" + importedName
-                                + (importedHasLyrics ? " ✓  歌词已填入" : "（无歌词，可只写歌曲信息）"));
+                                + (importedHasLyrics ? " ✓  歌词已填入"
+                                    : "（本地无歌词，点文本框里的「从网上下载」）"));
                             log("INFO", "已导入音频：" + importedName
-                                + "，歌词=" + (importedHasLyrics ? importedLyrics.length() + " 字" : "无"));
+                                + "，歌词=" + (importedHasLyrics ? importedLyrics.length() + " 字"
+                                    : "本地无，已显示云端下载入口"));
                         }
                     });
                 } catch (final Throwable t) {
@@ -6461,7 +6493,7 @@ public class MainActivity extends Activity {
      *
      * <p>导入 MP3 后，点「生成语音」会一直走「加工导入文件」分支，
      * 想用 TTS 重新生成新 MP3 时没有出口。这里提供一个显式操作：
-     * 清掉导入状态、缓存副本、歌曲信息与封面，文本框内容保留，
+     * 清掉导入状态、缓存副本、歌词、歌曲信息与封面，
      * 之后点生成就回到正常的 Edge TTS 合成流程。
      */
     private void confirmClearImportedMp3() {
@@ -6472,7 +6504,7 @@ public class MainActivity extends Activity {
         showConfirmDialog(
             "清除已导入的 MP3",
             "清除后不再加工这份 MP3，可以直接输入文本、点「生成语音」生成新的 MP3。\n\n"
-                + "文本框里的内容会保留；歌曲信息与封面会恢复默认。",
+                + "文本框里的歌词也会清空；歌曲信息与封面会恢复默认。",
             "取消", null,
             "清除", new Runnable() {
                 @Override public void run() { clearImportedMp3Now(); }
@@ -6488,6 +6520,13 @@ public class MainActivity extends Activity {
         final String oldBaseName = importedBaseName;
         final String textNow = showingLostPlaceholder ? "" : etInput.getText().toString();
         clearImportedAudioState();
+        // 歌词属于导入的 MP3，一并清空（含云端恢复出来的歌词 / 占位提示）
+        clearTextLostPlaceholder();
+        restoringSession = true;
+        etInput.setText("");
+        restoringSession = false;
+        tvCount.setText("0 字");
+        lockedTextSnapshot = null;
         loadedSourcePath = null;
         for (Chunk c : chunks) {
             if (c.audioFile != null) {
@@ -6545,10 +6584,9 @@ public class MainActivity extends Activity {
             log("WARN", "清除导入 MP3 的歌曲信息失败: " + t.getMessage());
         }
         unlockCoverAndRestore();
-        clearTextLostPlaceholder();
         updateUiState(false);
-        tvStatus.setText("已清除导入的 MP3，可以直接生成新的音频");
-        log("INFO", "已清除导入的 MP3，回到 TTS 合成流程");
+        tvStatus.setText("已清除导入的 MP3 和歌词，可以直接生成新的音频");
+        log("INFO", "已清除导入的 MP3 及歌词，回到 TTS 合成流程");
     }
 
     private void doSave() {

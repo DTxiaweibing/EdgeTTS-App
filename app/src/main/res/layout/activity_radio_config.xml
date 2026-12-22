@@ -1,0 +1,231 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="16dp">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="生成直播配置 list.json"
+            android:textSize="20sp"
+            android:textStyle="bold" />
+
+        <EditText
+            android:id="@+id/etGhToken"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="GitHub Token（仅本机保存）"
+            android:inputType="textPassword" />
+
+        <EditText
+            android:id="@+id/etPublicDomain"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="R2 公开域名（仅本地预览用）"
+            android:inputType="textUri" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <Spinner
+                android:id="@+id/spBucket"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1" />
+
+            <Button
+                android:id="@+id/btnScan"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="扫描 R2" />
+        </LinearLayout>
+
+        <EditText
+            android:id="@+id/etPrefix"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="前缀（可空）"
+            android:inputType="text" />
+
+        <EditText
+            android:id="@+id/etMarqueeText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="预览跑马灯文案"
+            android:inputType="text" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <EditText
+                android:id="@+id/etMarqueeStart"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:hint="预览开始时间(秒)"
+                android:inputType="number" />
+
+            <Button
+                android:id="@+id/btnPickMarquee"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="选时间" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <EditText
+                android:id="@+id/etIntervalMin"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:hint="间隔最小"
+                android:inputType="number"
+                android:text="1" />
+
+            <EditText
+                android:id="@+id/etIntervalMax"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:hint="间隔最大"
+                android:inputType="number"
+                android:text="1" />
+        </LinearLayout>
+
+        <EditText
+            android:id="@+id/etSessionId"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="节目编号 id"
+            android:inputType="text" />
+
+        <EditText
+            android:id="@+id/etSessionTitle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="节目标题"
+            android:inputType="text" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <EditText
+                android:id="@+id/etMainStart"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:hint="正片开始时间(秒)"
+                android:inputType="number" />
+
+            <Button
+                android:id="@+id/btnPickMainStart"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="选时间" />
+        </LinearLayout>
+
+        <EditText
+            android:id="@+id/etWarmupLead"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="暖场提前秒数"
+            android:inputType="number"
+            android:text="1800" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="暖场视频 / 主视频 / 冷却视频" />
+
+        <Spinner
+            android:id="@+id/spWarmupVideo"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content" />
+
+        <Spinner
+            android:id="@+id/spMainVideo"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content" />
+
+        <Spinner
+            android:id="@+id/spCooldownVideo"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <CheckBox
+                android:id="@+id/cbAutoMainEnd"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:checked="true"
+                android:text="自动获取" />
+
+            <EditText
+                android:id="@+id/etMainEnd"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:hint="正片时长/结束时间(秒)"
+                android:inputType="number" />
+        </LinearLayout>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="音频（勾选加入轮播）" />
+
+        <LinearLayout
+            android:id="@+id/llAudioList"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical" />
+
+        <Button
+            android:id="@+id/btnPreview"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="生成预览" />
+
+        <TextView
+            android:id="@+id/tvStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text=""
+            android:textIsSelectable="true" />
+
+        <TextView
+            android:id="@+id/tvPreview"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingTop="8dp"
+            android:textIsSelectable="true"
+            android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/btnUpload"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="确认上传" />
+    </LinearLayout>
+</ScrollView>

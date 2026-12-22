@@ -6,14 +6,14 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!-- 读写外部存储 -->
-    <!-- WRITE_EXTERNAL_STORAGE 对 Android 9 及以下生效（API 30 起分区存储自动忽略） -->
+    <!-- WRITE_EXTERNAL_STORAGE 在 Android 9 及以下生效（API 30 分区存储后自动失效） -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="29" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
-    <!-- Android 13+ 读音频需要单独授权（音频库扫描用） -->
+    <!-- Android 13+ 读取音频需要单独的媒体权限（音频库扫描用） -->
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
-    <!-- 删除非媒体文件（.ttsmap）和重装前的旧文件需要它 -->
+    <!-- 删除其他媒体文件（.ttsmap）等卸载前的旧文件时需要 -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
 
     <!-- extractNativeLibs：FFmpeg 的 .so 必须解压到磁盘才能 loadLibrary -->
@@ -34,11 +34,15 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <!-- 对象存储浏览器：独立整页，沿用原 R2App 的样式 -->
+        <!-- 对象存储：独立列表页（从原 R2App 导入样式） -->
         <activity
             android:name=".r2.R2StorageActivity"
             android:exported="false"
             android:label="对象存储" />
+        <activity
+            android:name=".r2.RadioConfigActivity"
+            android:exported="false"
+            android:label="生成直播配置" />
     </application>
 
 </manifest>

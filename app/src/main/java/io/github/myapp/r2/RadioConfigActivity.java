@@ -33,6 +33,7 @@ public final class RadioConfigActivity extends Activity {
     private String lastSha;
     private String scannedBucket = "";
     private String mainEndNote = "";
+    private String autoSessionId = "";
     private final List<R2Item> mp3Items = new ArrayList<>();
     private final List<R2Item> mp4Items = new ArrayList<>();
 
@@ -188,13 +189,24 @@ public final class RadioConfigActivity extends Activity {
 
     private void autoFillSession() {
         int nextVersion = (remoteState == null ? 0 : remoteState.getVersion()) + 1;
-        if (text(R.id.etSessionId).isEmpty()) {
-            setText(R.id.etSessionId, "welcome-flow-" + nextVersion);
+        String autoId = "welcome-flow-" + nextVersion;
+        String currentId = text(R.id.etSessionId);
+        if (currentId.isEmpty() || currentId.equals(autoSessionId)) {
+            setText(R.id.etSessionId, autoId);
+            autoSessionId = autoId;
         }
         if (text(R.id.etSessionTitle).isEmpty()) {
             String marquee = text(R.id.etMarqueeText);
             setText(R.id.etSessionTitle, marquee.isEmpty() ? "欢迎来到直播间" : marquee);
         }
+    }
+
+    private String resolveSessionId() {
+        String current = text(R.id.etSessionId);
+        if (current.isEmpty() || current.equals(autoSessionId)) {
+            return "welcome-flow-" + ((remoteState == null ? 0 : remoteState.getVersion()) + 1);
+        }
+        return current;
     }
 
     private void generatePreview() {
@@ -268,12 +280,13 @@ public final class RadioConfigActivity extends Activity {
     private RadioConfig buildConfig(List<PlaylistItem> playlist, long mainEnd) {
         return new RadioConfig(text(R.id.etPublicDomain), text(R.id.etMarqueeText),
                 parseLong(text(R.id.etMarqueeStart)), parseInt(text(R.id.etIntervalMin)),
-                parseInt(text(R.id.etIntervalMax)), text(R.id.etSessionId), text(R.id.etSessionTitle),
+                parseInt(text(R.id.etIntervalMax)), resolveSessionId(), text(R.id.etSessionTitle),
                 parseLong(text(R.id.etMainStart)), mainEnd, parseInt(text(R.id.etWarmupLead)),
                 playlist, selected(R.id.spWarmupVideo), selected(R.id.spMainVideo), selected(R.id.spCooldownVideo));
     }
 
     private void showPreview(RadioJsonGenerator.Result result) {
+        autoFillSession();
         lastJson = result.getJson();
         ((TextView) findViewById(R.id.tvPreview)).setText(result.getJson());
         StringBuilder sb = new StringBuilder();

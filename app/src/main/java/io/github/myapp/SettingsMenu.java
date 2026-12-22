@@ -3,7 +3,7 @@ package io.github.myapp;
 import android.app.Activity;
 
 /**
- * 右上角菜单：程序信息、对象存储、生成直播配置。
+ * 右上角菜单：歌曲信息、对象存储、生成直播配置。
  */
 public final class SettingsMenu {
 

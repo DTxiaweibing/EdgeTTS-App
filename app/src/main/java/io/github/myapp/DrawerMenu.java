@@ -13,7 +13,7 @@ import android.view.WindowManager;
 import android.widget.FrameLayout;
 
 /**
- * 左侧滑出的抽屉式菜单（程序信息 / 对象存储 / 生成直播配置）。
+ * 左侧滑出的抽屉式菜单（歌曲信息 / 对象存储 / 生成直播配置）。
  */
 final class DrawerMenu {
 

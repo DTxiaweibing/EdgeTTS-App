@@ -3378,10 +3378,16 @@ public class MainActivity extends Activity {
                     if (mapOk && origText[0] != null && origText[0].length() > 0) {
                         lyrics = origText[0];
                         hasExactWordMap = true;
-                    } else if (tags != null && tags.usltText != null) {
-                        lyrics = LrcLyrics.toPlainText(tags.usltText);
-                        hasExactWordMap = false;
                     } else {
+                        // 没有 PRIV 映射表时，依次尝试 USLT（LRC）和 SYLT（标准同步歌词）
+                        String usltPlain = (tags != null && tags.usltText != null)
+                            ? LrcLyrics.toPlainText(tags.usltText) : "";
+                        if (usltPlain.trim().length() > 0) {
+                            lyrics = usltPlain;
+                        } else if (tags != null && tags.syltText != null
+                            && tags.syltText.trim().length() > 0) {
+                            lyrics = tags.syltText;
+                        }
                         hasExactWordMap = false;
                     }
                     loadedUsltLyrics = (tags != null && tags.usltText != null) ? tags.usltText : null;
@@ -3389,7 +3395,7 @@ public class MainActivity extends Activity {
                     // 来自旧版 .ttsmap 伴生文件的歌词，生成时会重新写进新文件
                     boolean lyricsFromTags = tags != null
                         && ((tags.mapData != null && tags.mapData.trim().length() > 0)
-                            || tags.usltText != null);
+                            || tags.usltText != null || tags.syltText != null);
                     importedOriginalText = lyricsFromTags ? lyrics : null;
                     importedExactMap = (tags != null && tags.mapData != null
                         && tags.mapData.trim().length() > 0);

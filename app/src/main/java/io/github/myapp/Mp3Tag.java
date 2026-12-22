@@ -99,6 +99,8 @@ public final class Mp3Tag {
          * 重新写标签不能把文件原有的歌词丢掉。
          */
         public byte[] syltFrame;
+        /** 从 SYLT 帧还原出的纯文本歌词（可能为 null）。 */
+        public String syltText;
         /** 原样保留的 USLT 歌词文本。 */
         public String usltText;
 
@@ -184,18 +186,10 @@ public final class Mp3Tag {
                     d("read: 帧 APIC 封面 " + body.length + "B mime=" + out.coverMime
                         + " 图字节=" + (out.cover == null ? -1 : out.cover.length));
                 } else if ("SYLT".equals(fid)) {
-                    // 只记「有没有」并把帧体存下来：导入加工时如果用户没提供新歌词，
-                    // 原歌词要原样写回去，不能被这次重写标签弄丢。
+                    // 记下原始帧（改写标签时原样保留）并还原出纯文本歌词供导入使用
                     out.hasSylt = true;
-                    if (out.syltFrame == null) {
-                        try {
-                            byte[] syltHeader = frameHeader("SYLT", body.length);
-                            byte[] full = new byte[syltHeader.length + body.length];
-                            System.arraycopy(syltHeader, 0, full, 0, syltHeader.length);
-                            System.arraycopy(body, 0, full, syltHeader.length, body.length);
-                            out.syltFrame = full;
-                        } catch (Throwable ignored) {}
-                    }
+                    if (out.syltFrame == null) out.syltFrame = SyltParser.withFrameHeader(body);
+                    if (out.syltText == null) out.syltText = SyltParser.parseText(body);
                 } else if ("USLT".equals(fid)) {
                     out.hasUslt = true;
                     if (out.usltText == null) parseUslt(body, out);

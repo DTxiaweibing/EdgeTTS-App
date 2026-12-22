@@ -1,0 +1,373 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/radio_page_bg"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="14dp">
+
+        <TextView
+            style="@style/RadioPageTitle"
+            android:text="生成直播配置 list.json" />
+
+        <!-- ===== 卡片 1：存储 & 凭证 ===== -->
+        <LinearLayout style="@style/RadioCard">
+
+            <TextView style="@style/RadioCardTitle" android:text="存储 &amp; 凭证" />
+
+            <LinearLayout style="@style/RadioItem">
+                <TextView style="@style/RadioLabel" android:text="① GitHub Token" />
+                <TextView style="@style/RadioHint" android:text="只存本机，不会写进 JSON" />
+                <EditText
+                    android:id="@+id/etGhToken"
+                    style="@style/RadioInput"
+                    android:hint="粘贴 GitHub Token"
+                    android:inputType="textPassword" />
+            </LinearLayout>
+
+            <LinearLayout style="@style/RadioItem">
+                <TextView style="@style/RadioLabel" android:text="② R2 公开域名" />
+                <TextView style="@style/RadioHint" android:text="只用于本地预览，不写进 JSON，例如 https://pub-xxxx.r2.dev" />
+                <EditText
+                    android:id="@+id/etPublicDomain"
+                    style="@style/RadioInput"
+                    android:hint="https://pub-xxxx.r2.dev"
+                    android:inputType="textUri" />
+            </LinearLayout>
+
+            <LinearLayout style="@style/RadioItem">
+                <TextView style="@style/RadioLabel" android:text="③ 存储桶" />
+                <TextView style="@style/RadioHint" android:text="先点右侧「扫描 R2」" />
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal">
+
+                    <Spinner
+                        android:id="@+id/spBucket"
+                        style="@style/RadioSpinner"
+                        android:layout_width="0dp"
+                        android:layout_weight="1" />
+
+                    <Button
+                        android:id="@+id/btnScan"
+                        style="@style/RadioBtnSecondary"
+                        android:layout_width="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:text="扫描 R2" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <LinearLayout style="@style/RadioItem">
+                <TextView style="@style/RadioLabel" android:text="④ 扫描前缀" />
+                <TextView style="@style/RadioHint" android:text="可空，例如 水产必学班/；留空表示整个桶" />
+                <EditText
+                    android:id="@+id/etPrefix"
+                    style="@style/RadioInput"
+                    android:hint="留空表示整个桶"
+                    android:inputType="text" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- ===== 卡片 2：跑马灯配置 ===== -->
+        <LinearLayout style="@style/RadioCard">
+
+            <TextView style="@style/RadioCardTitle" android:text="跑马灯配置" />
+
+            <LinearLayout style="@style/RadioItem">
+                <TextView style="@style/RadioLabel" android:text="⑤ 跑马灯文案 marquee.text" />
+                <EditText
+                    android:id="@+id/etMarqueeText"
+                    style="@style/RadioInput"
+                    android:hint="滚动显示的文字，例如 三天后晚上20点直播VIP第一课"
+                    android:inputType="text" />
+            </LinearLayout>
+
+            <LinearLayout style="@style/RadioItem">
+                <TextView style="@style/RadioLabel" android:text="⑥ 跑马灯开始时间" />
+                <TextView style="@style/RadioHint" android:text="上面填可读时间，下面小字是写进 JSON 的时间戳" />
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal">
+
+                    <EditText
+                        android:id="@+id/etMarqueeStart"
+                        style="@style/RadioInput"
+                        android:layout_width="0dp"
+                        android:layout_weight="1"
+                        android:hint="例如 2026-12-22 14:05:00"
+                        android:inputType="text" />
+
+                    <Button
+                        android:id="@+id/btnPickMarquee"
+                        style="@style/RadioBtnSecondary"
+                        android:layout_width="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:text="选时间" />
+                </LinearLayout>
+                <TextView
+                    android:id="@+id/tvMarqueeStartTs"
+                    style="@style/RadioHint"
+                    android:layout_marginTop="4dp"
+                    android:text="时间戳：未选择" />
+            </LinearLayout>
+
+            <LinearLayout style="@style/RadioItem">
+                <TextView style="@style/RadioLabel" android:text="⑦ 跑马灯间隔分钟（min/max）" />
+                <TextView style="@style/RadioHint" android:text="一般 1/1；填 60 表示 1 小时一次" />
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal">
+
+                    <EditText
+                        android:id="@+id/etIntervalMin"
+                        style="@style/RadioInput"
+                        android:layout_width="0dp"
+                        android:layout_weight="1"
+                        android:hint="最小"
+                        android:inputType="number"
+                        android:text="1" />
+
+                    <EditText
+                        android:id="@+id/etIntervalMax"
+                        style="@style/RadioInput"
+                        android:layout_width="0dp"
+                        android:layout_marginStart="8dp"
+                        android:layout_weight="1"
+                        android:hint="最大"
+                        android:inputType="number"
+                        android:text="1" />
+                </LinearLayout>
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- ===== 卡片 3：直播场次基础信息 ===== -->
+        <LinearLayout style="@style/RadioCard">
+
+            <TextView style="@style/RadioCardTitle" android:text="直播场次基础信息" />
+
+            <LinearLayout style="@style/RadioItem">
+                <TextView style="@style/RadioLabel" android:text="⑧ 节目编号 sessions.id" />
+                <TextView style="@style/RadioHint" android:text="一场一个编号，留空自动生成 welcome-flow-版本号" />
+                <EditText
+                    android:id="@+id/etSessionId"
+                    style="@style/RadioInput"
+                    android:hint="例如 welcome-flow-34"
+                    android:inputType="text" />
+            </LinearLayout>
+
+            <LinearLayout style="@style/RadioItem">
+                <TextView style="@style/RadioLabel" android:text="⑨ 节目标题 sessions.title" />
+                <TextView style="@style/RadioHint" android:text="直播间的名字，随便写" />
+                <EditText
+                    android:id="@+id/etSessionTitle"
+                    style="@style/RadioInput"
+                    android:hint="例如 南美白对虾养殖VIP第一课"
+                    android:inputType="text" />
+            </LinearLayout>
+
+            <LinearLayout style="@style/RadioItem">
+                <TextView style="@style/RadioLabel" android:text="⑩ 正片开始时间 main_start" />
+                <TextView style="@style/RadioHint" android:text="点右侧选时间，下面小字是时间戳" />
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal">
+
+                    <EditText
+                        android:id="@+id/etMainStart"
+                        style="@style/RadioInput"
+                        android:layout_width="0dp"
+                        android:layout_weight="1"
+                        android:hint="例如 2026-12-24 20:00:00"
+                        android:inputType="text" />
+
+                    <Button
+                        android:id="@+id/btnPickMainStart"
+                        style="@style/RadioBtnSecondary"
+                        android:layout_width="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:text="选时间" />
+                </LinearLayout>
+                <TextView
+                    android:id="@+id/tvMainStartTs"
+                    style="@style/RadioHint"
+                    android:layout_marginTop="4dp"
+                    android:text="时间戳：未选择" />
+            </LinearLayout>
+
+            <LinearLayout style="@style/RadioItem">
+                <TextView style="@style/RadioLabel" android:text="⑪ 暖场提前秒数" />
+                <TextView style="@style/RadioHint" android:text="warmup_start = main_start − 此值，默认 1800" />
+                <EditText
+                    android:id="@+id/etWarmupLead"
+                    style="@style/RadioInput"
+                    android:hint="默认 1800"
+                    android:inputType="number"
+                    android:text="1800" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- ===== 卡片 4：视频与结束时间 ===== -->
+        <LinearLayout style="@style/RadioCard">
+
+            <TextView style="@style/RadioCardTitle" android:text="视频与结束时间" />
+
+            <LinearLayout style="@style/RadioItem">
+                <TextView style="@style/RadioLabel" android:text="⑫ 视频选择" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="暖场视频"
+                        android:textColor="@color/radio_label"
+                        android:textSize="14sp" />
+
+                    <Spinner
+                        android:id="@+id/spWarmupVideo"
+                        style="@style/RadioSpinner"
+                        android:layout_width="0dp"
+                        android:layout_weight="2" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="主视频"
+                        android:textColor="@color/radio_label"
+                        android:textSize="14sp" />
+
+                    <Spinner
+                        android:id="@+id/spMainVideo"
+                        style="@style/RadioSpinner"
+                        android:layout_width="0dp"
+                        android:layout_weight="2" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="散场视频"
+                        android:textColor="@color/radio_label"
+                        android:textSize="14sp" />
+
+                    <Spinner
+                        android:id="@+id/spCooldownVideo"
+                        style="@style/RadioSpinner"
+                        android:layout_width="0dp"
+                        android:layout_weight="2" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <LinearLayout style="@style/RadioItem">
+                <TextView style="@style/RadioLabel" android:text="⑬ 正片结束时间 main_end" />
+                <TextView style="@style/RadioHint" android:text="勾选自动=主视频时长，取消自动后可选时间" />
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <CheckBox
+                        android:id="@+id/cbAutoMainEnd"
+                        style="@style/RadioCheck"
+                        android:checked="true"
+                        android:text="自动获取" />
+
+                    <EditText
+                        android:id="@+id/etMainEnd"
+                        style="@style/RadioInput"
+                        android:layout_width="0dp"
+                        android:layout_marginStart="8dp"
+                        android:layout_weight="1"
+                        android:hint="取消自动后选时间"
+                        android:inputType="text" />
+
+                    <Button
+                        android:id="@+id/btnPickMainEnd"
+                        style="@style/RadioBtnSecondary"
+                        android:layout_width="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:text="选时间" />
+                </LinearLayout>
+                <TextView
+                    android:id="@+id/tvMainEndTs"
+                    style="@style/RadioHint"
+                    android:layout_marginTop="4dp"
+                    android:text="时间戳：自动" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- ===== 卡片 5：轮播音频 ===== -->
+        <LinearLayout style="@style/RadioCard">
+
+            <TextView style="@style/RadioCardTitle" android:text="⑭ 轮播音频" />
+            <TextView style="@style/RadioHint" android:text="勾选加入；已在列表中的会保留，取消也不会删除旧条目" />
+
+            <LinearLayout
+                android:id="@+id/llAudioList"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
+        </LinearLayout>
+
+        <!-- ===== 卡片 6：预览与上传 ===== -->
+        <LinearLayout style="@style/RadioCard">
+
+            <Button
+                android:id="@+id/btnPreview"
+                style="@style/RadioBtnPrimary"
+                android:layout_width="match_parent"
+                android:layout_marginBottom="10dp"
+                android:text="生成预览" />
+
+            <TextView
+                android:id="@+id/tvStatus"
+                style="@style/RadioStatus"
+                android:text="" />
+
+            <TextView
+                android:id="@+id/tvPreview"
+                style="@style/RadioPreview"
+                android:text="生成预览后显示在这里" />
+
+            <Button
+                android:id="@+id/btnUpload"
+                style="@style/RadioBtnPrimary"
+                android:layout_width="match_parent"
+                android:layout_marginTop="12dp"
+                android:text="确认上传" />
+        </LinearLayout>
+    </LinearLayout>
+</ScrollView>

@@ -282,3 +282,15 @@ app/libs/                  # 本地 jar（手动下载，避免依赖传递问�
 ## 许可
 
 本项目仅供个人学习使用。Edge 语音合成服务的版权归微软所有。
+
+---
+
+## 生成直播配置（list.json）
+
+侧边菜单 `生成直播配置` 可扫描 R2 中的 MP3/MP4，读取远端现有 `list.json`，按固定 schema 生成并上传新版本（只增版本号，不改历史 `start_timestamp` / 已有播放项）。
+
+- **MP4 预处理（必须）**：上传视频前先执行  
+  `ffmpeg -i input.mp4 -map 0 -c copy -movflags +faststart output.mp4`  
+  这是无损 remux，只把 moov 前置；生成器可用一次 Range 读取时长。
+- **Token 安全**：GitHub Token 只在本机 `SharedPreferences` 私有存储，运行时输入/使用；不会写入 `list.json`、不会写入源码/日志，也不会打进 APK。
+- **格式约束**：输出严格使用现有实际 `list.json` 字段（`version/updated_at/marquee/carousel/sessions`），不输出 `public_domain/config/categories/host/title/cooldown_end` 等额外字段；`file`/视频字段保持相对 R2 key。

@@ -27,4 +27,21 @@
     <color name="r2_folder_orange">#FFA000</color>
     <color name="r2_file">#1D1B20</color>
 
+    <!-- ===== 生成直播配置页（参考网页卡片样式） ===== -->
+    <color name="radio_page_bg">#F3F4F6</color>
+    <color name="radio_card_bg">#FFFFFF</color>
+    <color name="radio_card_title">#374151</color>
+    <color name="radio_label">#444444</color>
+    <color name="radio_desc">#6B7280</color>
+    <color name="radio_border">#D1D5DB</color>
+    <color name="radio_input_text">#222222</color>
+    <color name="radio_placeholder">#9CA3AF</color>
+    <color name="radio_primary">#2563EB</color>
+    <color name="radio_primary_pressed">#1D4ED8</color>
+    <color name="radio_secondary">#E5E7EB</color>
+    <color name="radio_secondary_pressed">#D1D5DB</color>
+    <color name="radio_preview_bg">#111827</color>
+    <color name="radio_preview_text">#E5E7EB</color>
+    <color name="radio_sha">#10B981</color>
+
 </resources>

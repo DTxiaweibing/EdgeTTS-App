@@ -1,6 +1,6 @@
 package io.github.myapp.r2;
 
-public final class R2MediaMetaReader {
+public final class R2MediaMetaReader implements MediaSource {
 
     public interface RangeSource {
         byte[] read(String key, long start, long endInclusive);

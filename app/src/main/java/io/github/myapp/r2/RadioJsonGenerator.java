@@ -5,10 +5,7 @@ import com.alibaba.fastjson.JSONObject;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 
 public final class RadioJsonGenerator {
 
@@ -16,29 +13,95 @@ public final class RadioJsonGenerator {
         private final String json;
         private final List<String> anomalies;
         private final int nextVersion;
+        private final long startTimestamp;
+        private final List<PlaylistItem> playlist;
+        private final RadioTimeline.Anchor anchor;
 
-        public Result(String json, List<String> anomalies, int nextVersion) {
+        public Result(String json, List<String> anomalies, int nextVersion, long startTimestamp,
+                List<PlaylistItem> playlist, RadioTimeline.Anchor anchor) {
             this.json = json;
             this.anomalies = Collections.unmodifiableList(new ArrayList<>(anomalies));
             this.nextVersion = nextVersion;
+            this.startTimestamp = startTimestamp;
+            this.playlist = Collections.unmodifiableList(new ArrayList<>(playlist));
+            this.anchor = anchor;
         }
 
         public String getJson() { return json; }
         public List<String> getAnomalies() { return anomalies; }
         public int getNextVersion() { return nextVersion; }
+        public long getStartTimestamp() { return startTimestamp; }
+        public List<PlaylistItem> getPlaylist() { return playlist; }
+        public PlaylistItem getCurrentItem() { return anchor.getCurrentItem(); }
+        public int getCurrentPositionSec() { return anchor.getCurrentPositionSec(); }
+        public int getCurrentRemainingSec() { return anchor.getCurrentRemainingSec(); }
+        public PlaylistItem getNextItem() { return anchor.getNextItem(); }
+        public boolean requiresForceConfirm() { return anchor.requiresForceConfirm(); }
+        public boolean isForceApplied() {
+            return anchor.getMode() == RadioTimeline.Mode.FORCE_APPLIED;
+        }
+
+        public String getForceConfirmFile() {
+            if (!requiresForceConfirm()) return null;
+            PlaylistItem current = anchor.getCurrentItem();
+            return current == null ? null : current.getKey();
+        }
+
+        public RemoteConfigState toRemoteState(String sha) {
+            return new RemoteConfigState(nextVersion, startTimestamp, sha, playlist);
+        }
     }
 
     private RadioJsonGenerator() {
     }
 
     public static Result build(RadioConfig config, RemoteConfigState previous, long nowSec) {
+        return build(config, previous, nowSec, null);
+    }
+
+    public static Result build(RadioConfig config, RemoteConfigState previous, long nowSec,
+            String forceConfirmedFile) {
         validate(config);
+        List<PlaylistItem> normalized = normalizePlaylist(config);
+        List<String> anomalies = collectAnomalies(normalized);
         int nextVersion = (previous == null ? 0 : previous.getVersion()) + 1;
-        long startTimestamp = previous == null ? nowSec : previous.getStartTimestamp();
+        List<PlaylistItem> oldPlaylist = previous == null
+                ? Collections.<PlaylistItem>emptyList() : previous.getPlaylist();
+        long oldStart = previous == null ? 0L : previous.getStartTimestamp();
+        RadioTimeline.Anchor anchor = RadioTimeline.decide(
+                oldPlaylist, oldStart, normalized, nowSec, forceConfirmedFile);
+        if (anchor.getMode() == RadioTimeline.Mode.FORCE_REQUIRED) {
+            return new Result(null, anomalies, nextVersion, 0L, normalized, anchor);
+        }
+        long startTimestamp = anchor.getStartTimestamp();
+        String json = buildJson(config, nextVersion, nowSec, startTimestamp, normalized);
+        return new Result(json, anomalies, nextVersion, startTimestamp, normalized, anchor);
+    }
+
+    private static List<PlaylistItem> normalizePlaylist(RadioConfig config) {
+        List<PlaylistItem> normalized = RadioPlaylistSnapshot.normalize(config.getPlaylist());
+        if (normalized.isEmpty()) {
+            throw new IllegalArgumentException("轮播音频至少勾选一个");
+        }
+        boolean allNonPositive = true;
+        for (PlaylistItem item : normalized) {
+            if (item.getDurationSec() > 0) {
+                allNonPositive = false;
+                break;
+            }
+        }
+        if (allNonPositive) {
+            throw new IllegalArgumentException("轮播音频时长必须大于 0");
+        }
+        return normalized;
+    }
+
+    private static List<String> collectAnomalies(List<PlaylistItem> playlist) {
         List<String> anomalies = new ArrayList<>();
-        List<PlaylistItem> merged = mergePlaylist(previous, config.getPlaylist(), anomalies);
-        String json = buildJson(config, nextVersion, nowSec, startTimestamp, merged);
-        return new Result(json, anomalies, nextVersion);
+        for (PlaylistItem item : playlist) {
+            if (item.getDurationSec() <= 0) anomalies.add("duration<=0: " + item.getKey());
+        }
+        return anomalies;
     }
 
     private static void validate(RadioConfig config) {
@@ -80,39 +143,13 @@ public final class RadioJsonGenerator {
         }
     }
 
-    private static List<PlaylistItem> mergePlaylist(RemoteConfigState previous,
-            List<PlaylistItem> selected, List<String> anomalies) {
-        Map<String, PlaylistItem> byKey = new LinkedHashMap<>();
-        if (previous != null) {
-            for (PlaylistItem item : previous.getPlaylist()) putIfMissing(byKey, item);
-        }
-        for (PlaylistItem item : selected) putIfMissing(byKey, item);
-        List<PlaylistItem> merged = new ArrayList<>(byKey.values());
-        Collections.sort(merged, new Comparator<PlaylistItem>() {
-            @Override
-            public int compare(PlaylistItem a, PlaylistItem b) {
-                if (a.getTrack() != b.getTrack()) return Integer.compare(a.getTrack(), b.getTrack());
-                return a.getKey().compareTo(b.getKey());
-            }
-        });
-        for (PlaylistItem item : merged) {
-            if (item.getDurationSec() <= 0) anomalies.add("duration<=0: " + item.getKey());
-        }
-        return merged;
-    }
-
-    private static void putIfMissing(Map<String, PlaylistItem> byKey, PlaylistItem item) {
-        if (item == null || item.getKey() == null) return;
-        if (!byKey.containsKey(item.getKey())) byKey.put(item.getKey(), item);
-    }
-
     private static String buildJson(RadioConfig config, int nextVersion, long nowSec,
-            long startTimestamp, List<PlaylistItem> merged) {
+            long startTimestamp, List<PlaylistItem> playlist) {
         JSONObject root = new JSONObject(true);
         root.put("version", Integer.valueOf(nextVersion));
         root.put("updated_at", Long.valueOf(nowSec));
         root.put("marquee", buildMarquee(config));
-        root.put("carousel", buildCarousel(startTimestamp, merged));
+        root.put("carousel", buildCarousel(startTimestamp, playlist));
         root.put("sessions", buildSessions(config));
         return root.toJSONString();
     }
@@ -127,18 +164,18 @@ public final class RadioJsonGenerator {
         return marquee;
     }
 
-    private static JSONObject buildCarousel(long startTimestamp, List<PlaylistItem> merged) {
+    private static JSONObject buildCarousel(long startTimestamp, List<PlaylistItem> playlist) {
         JSONObject carousel = new JSONObject(true);
         carousel.put("start_timestamp", Long.valueOf(startTimestamp));
-        JSONArray playlist = new JSONArray();
-        for (PlaylistItem item : merged) {
+        JSONArray out = new JSONArray();
+        for (PlaylistItem item : playlist) {
             JSONObject o = new JSONObject(true);
             o.put("track", Integer.valueOf(item.getTrack()));
             o.put("file", item.getKey());
             o.put("duration", Integer.valueOf(item.getDurationSec()));
-            playlist.add(o);
+            out.add(o);
         }
-        carousel.put("playlist", playlist);
+        carousel.put("playlist", out);
         return carousel;
     }
 

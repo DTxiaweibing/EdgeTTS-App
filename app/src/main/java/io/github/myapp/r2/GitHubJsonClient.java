@@ -35,8 +35,7 @@ public final class GitHubJsonClient {
     public String save(String path, String branch, String token, String json, String expectedSha) throws Exception {
         HttpTransport.Response resp = put(path, branch, token, json, expectedSha);
         if (resp.getCode() == 409) {
-            RemoteConfigState fresh = load(path, branch, token, 0L);
-            resp = put(path, branch, token, json, fresh.getSha());
+            throw new GitHubConflictException("远端 list.json 已被其他设备修改，请重新上传");
         }
         if (resp.getCode() < 200 || resp.getCode() >= 300) {
             throw new IllegalStateException("GitHub save failed: HTTP " + resp.getCode());

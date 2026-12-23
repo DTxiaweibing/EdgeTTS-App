@@ -3,6 +3,7 @@ package io.github.myapp.r2;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
@@ -52,20 +53,30 @@ public class GitHubJsonClientTest {
     }
 
     @Test
-    public void retriesOnConflictWithFreshSha() throws Exception {
-        String remote = "{\"sha\":\"refreshed-sha\",\"content\":\"" + base64("{\"version\":5,\"carousel\":{\"start_timestamp\":100,\"playlist\":[]}}") + "\"}";
-        FakeTransport fake = new FakeTransport()
-                .enqueue(409, "{\"message\":\"conflict\"}")
-                .enqueue(200, remote)
-                .enqueue(200, "{\"content\":{\"sha\":\"new-sha\"}}");
+    public void save_conflictAbortsWithoutRetryOrLoad() throws Exception {
+        FakeTransport fake = new FakeTransport().enqueue(409, "{\"message\":\"conflict\"}");
         GitHubJsonClient client = new GitHubJsonClient(fake, "DTxiaweibing/shrimp-music");
 
-        String sha = client.save("list.json", "main", "secret-token", "{\"version\":6}", "old-sha");
+        GitHubConflictException thrown = assertThrows(GitHubConflictException.class,
+                () -> client.save("list.json", "main", "secret-token", "{\"version\":6}", "old-sha"));
 
-        assertEquals("new-sha", sha);
-        assertEquals(3, fake.calls.size());
-        assertTrue(fake.calls.get(2).body.contains("\"sha\":\"refreshed-sha\""));
-        assertFalse(fake.calls.get(2).body.contains("\"sha\":\"old-sha\""));
+        assertEquals("远端 list.json 已被其他设备修改，请重新上传", thrown.getMessage());
+        assertEquals(1, fake.calls.size());
+        assertEquals("PUT", fake.calls.get(0).method);
+        assertTrue(fake.calls.get(0).body.contains("\"sha\":\"old-sha\""));
+        assertFalse(fake.calls.get(0).body.contains("new-sha"));
+    }
+
+    @Test
+    public void save_otherFailureStillThrowsIllegalState() throws Exception {
+        FakeTransport fake = new FakeTransport().enqueue(500, "{\"message\":\"boom\"}");
+        GitHubJsonClient client = new GitHubJsonClient(fake, "DTxiaweibing/shrimp-music");
+
+        IllegalStateException thrown = assertThrows(IllegalStateException.class,
+                () -> client.save("list.json", "main", "secret-token", "{\"version\":6}", "old-sha"));
+
+        assertEquals("GitHub save failed: HTTP 500", thrown.getMessage());
+        assertEquals(1, fake.calls.size());
     }
 
     @Test

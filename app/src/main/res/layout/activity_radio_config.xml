@@ -333,7 +333,7 @@
         <LinearLayout style="@style/RadioCard">
 
             <TextView style="@style/RadioCardTitle" android:text="⑭ 轮播音频" />
-            <TextView style="@style/RadioHint" android:text="勾选加入；已在列表中的会保留，取消也不会删除旧条目" />
+            <TextView style="@style/RadioHint" android:text="上传时以当前勾选为完整列表，未勾选或 R2 已不存在的曲目会从 JSON 移除" />
 
             <LinearLayout
                 android:id="@+id/llAudioList"

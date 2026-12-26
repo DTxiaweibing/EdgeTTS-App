@@ -18,6 +18,7 @@ public final class R2RangeReader {
 
     public byte[] read(String bucket, String key, long start, long endInclusive) {
         HttpURLConnection conn = null;
+        boolean reusable = false;
         try {
             conn = openSignedGet(bucket, key);
             conn.setRequestProperty("Range", "bytes=" + start + "-" + endInclusive);
@@ -26,11 +27,13 @@ public final class R2RangeReader {
                 throw new R2Exception("Range 读取失败，HTTP " + code);
             }
             int max = (int) Math.max(0, endInclusive - start + 1);
-            return readBounded(conn.getInputStream(), max);
+            byte[] data = readBounded(conn.getInputStream(), max);
+            reusable = true;
+            return data;
         } catch (IOException e) {
             throw new R2Exception("Range 读取失败: " + key, e);
         } finally {
-            closeQuietly(conn);
+            if (!reusable) closeQuietly(conn);
         }
     }
 
@@ -60,10 +63,13 @@ public final class R2RangeReader {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buffer = new byte[BUFFER_SIZE];
         int remaining = maxBytes;
-        int n;
-        while (remaining > 0 && (n = in.read(buffer, 0, Math.min(buffer.length, remaining))) != -1) {
-            out.write(buffer, 0, n);
-            remaining -= n;
+        try (InputStream input = in) {
+            int n;
+            while (remaining > 0
+                    && (n = input.read(buffer, 0, Math.min(buffer.length, remaining))) != -1) {
+                out.write(buffer, 0, n);
+                remaining -= n;
+            }
         }
         return out.toByteArray();
     }

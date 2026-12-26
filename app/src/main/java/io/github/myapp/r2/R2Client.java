@@ -128,15 +128,20 @@ public final class R2Client {
         }
         String canonicalQuery = canonicalQueryString(query);
         HttpURLConnection conn = null;
+        boolean reusable = false;
         try {
             conn = openSigned("GET", encodePath("/" + bucket), canonicalQuery,
                     S3Signer.emptyPayloadHash());
             checkStatus(conn, "读取目录失败");
-            return parseListing(conn.getInputStream(), prefix);
+            try (InputStream body = conn.getInputStream()) {
+                R2Listing listing = parseListing(body, prefix);
+                reusable = true;
+                return listing;
+            }
         } catch (IOException e) {
             throw new R2Exception("读取目录失败，请检查网络与地址", e);
         } finally {
-            closeQuietly(conn);
+            if (!reusable) closeQuietly(conn);
         }
     }
 

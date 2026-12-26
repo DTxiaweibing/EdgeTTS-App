@@ -1,5 +1,6 @@
 package io.github.myapp.r2;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -62,23 +63,60 @@ public final class RadioUploadPreparer {
     public static Result prepare(RemoteSource remoteSource, BucketSource bucketSource,
             Request request, MediaSource media, long uploadNowSec,
             String forceConfirmedFile) throws Exception {
-        RemoteConfigState remote = remoteSource.loadLatest();
-        List<R2Item> items = bucketSource.listAll();
+        Sources sources = loadSources(remoteSource, bucketSource);
         Map<String, R2Item> mp3ByKey = new LinkedHashMap<>();
         Map<String, R2Item> mp4ByKey = new LinkedHashMap<>();
-        classify(items, mp3ByKey, mp4ByKey);
+        classify(sources.items, mp3ByKey, mp4ByKey);
+        RadioConfig base = request.getBaseConfig();
+        PrefetchingMediaSource prefetch = media instanceof PrefetchingMediaSource
+                ? (PrefetchingMediaSource) media : new PrefetchingMediaSource(media);
+        String mp4Key = request.isAutoMainEnd() ? base.getMainVideoKey() : null;
+        prefetch.prefetch(request.getSelectedKeys(), mp3ByKey, mp4Key, mp4ByKey);
         RadioPlaylistSnapshot.Result snapshot = RadioPlaylistSnapshot.build(
-                request.getSelectedKeys(), mp3ByKey, media);
+                request.getSelectedKeys(), mp3ByKey, prefetch);
         if (!snapshot.getMissingSelectedKeys().isEmpty()) {
             throw new IllegalStateException("R2 文件已不存在，请重新扫描: "
                     + snapshot.getMissingSelectedKeys());
         }
-        RadioConfig base = request.getBaseConfig();
-        long mainEndSec = resolveMainEnd(request.isAutoMainEnd(), base, mp4ByKey, media);
+        long mainEndSec = resolveMainEnd(request.isAutoMainEnd(), base, mp4ByKey, prefetch);
         RadioConfig config = buildConfig(base, snapshot.getPlaylist(), mainEndSec);
         RadioJsonGenerator.Result generated = RadioJsonGenerator.build(
-                config, remote, uploadNowSec, forceConfirmedFile);
-        return new Result(remote, snapshot, config, generated);
+                config, sources.remote, uploadNowSec, forceConfirmedFile);
+        return new Result(sources.remote, snapshot, config, generated);
+    }
+
+    private static Sources loadSources(RemoteSource remoteSource, BucketSource bucketSource)
+            throws Exception {
+        List<ParallelTasks.Task<Object>> tasks = new ArrayList<>();
+        tasks.add(new ParallelTasks.Task<Object>() {
+            @Override
+            public Object call() throws Exception {
+                return remoteSource.loadLatest();
+            }
+        });
+        tasks.add(new ParallelTasks.Task<Object>() {
+            @Override
+            public Object call() throws Exception {
+                return bucketSource.listAll();
+            }
+        });
+        List<Object> loaded = ParallelTasks.runAll(tasks, 2);
+        return new Sources((RemoteConfigState) loaded.get(0), castItems(loaded.get(1)));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<R2Item> castItems(Object value) {
+        return (List<R2Item>) value;
+    }
+
+    private static final class Sources {
+        final RemoteConfigState remote;
+        final List<R2Item> items;
+
+        Sources(RemoteConfigState remote, List<R2Item> items) {
+            this.remote = remote;
+            this.items = items;
+        }
     }
 
     private static void classify(List<R2Item> items, Map<String, R2Item> mp3ByKey,

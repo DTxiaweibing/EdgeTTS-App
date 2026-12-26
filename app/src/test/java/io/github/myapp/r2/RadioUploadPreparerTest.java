@@ -21,6 +21,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
 
 public class RadioUploadPreparerTest {
 
@@ -55,9 +57,9 @@ public class RadioUploadPreparerTest {
     private static final class FakeMedia implements MediaSource {
         private final Map<String, MediaMeta> mp3 = new HashMap<>();
         private final Map<String, MediaMeta> mp4 = new HashMap<>();
-        private final List<String> mp3Reads = new ArrayList<>();
-        private final List<String> mp4Reads = new ArrayList<>();
-        private final List<Long> mp4Sizes = new ArrayList<>();
+        private final List<String> mp3Reads = Collections.synchronizedList(new ArrayList<String>());
+        private final List<String> mp4Reads = Collections.synchronizedList(new ArrayList<String>());
+        private final List<Long> mp4Sizes = Collections.synchronizedList(new ArrayList<Long>());
 
         FakeMedia putMp3(String key, int track, long durationMs) {
             mp3.put(key, new MediaMeta(track, durationMs, null));
@@ -255,6 +257,63 @@ public class RadioUploadPreparerTest {
                         new FakeBucket(file("a.mp3", 123L), file("m.mp4", 123L)),
                         request, zeroMedia, 2000L, null));
         assertEquals(Collections.singletonList("m.mp4"), zeroMedia.mp4Reads);
+    }
+
+    @Test
+    public void prepare_reusesLongLivedMediaCacheAcrossPreviewUploadAndForceConfirm() throws Exception {
+        RemoteConfigState latest = new RemoteConfigState(5, 1000L, "latest-sha",
+                list(item("A", 1, 100), item("B", 2, 200), item("C", 3, 300)));
+        FakeRemote remote = new FakeRemote(latest);
+        FakeBucket bucket = new FakeBucket(file("A", 100L), file("B", 200L), file("C", 300L),
+                file("m.mp4", 123L));
+        FakeMedia media = new FakeMedia()
+                .putMp3("B", 2, 200000L)
+                .putMp3("C", 3, 300000L)
+                .putMp4("m.mp4", 600000L);
+        PrefetchingMediaSource sharedCache = new PrefetchingMediaSource(media);
+        RadioUploadPreparer.Request request = new RadioUploadPreparer.Request(
+                baseConfig(), true, set("B", "C"));
+
+        RadioUploadPreparer.Result preview = RadioUploadPreparer.prepare(
+                remote, bucket, request, sharedCache, 1080L, null);
+        RadioUploadPreparer.Result upload = RadioUploadPreparer.prepare(
+                remote, bucket, request, sharedCache, 1080L, null);
+        RadioUploadPreparer.Result confirmed = RadioUploadPreparer.prepare(
+                remote, bucket, request, sharedCache, 1120L,
+                preview.getGenerated().getForceConfirmFile());
+
+        assertTrue(preview.getGenerated().requiresForceConfirm());
+        assertEquals("A", preview.getGenerated().getForceConfirmFile());
+        assertTrue(upload.getGenerated().requiresForceConfirm());
+        assertNotNull(confirmed.getGenerated().getJson());
+        assertEquals(2, media.mp3Reads.size());
+        assertTrue(media.mp3Reads.containsAll(Arrays.asList("B", "C")));
+        assertEquals(Collections.singletonList("m.mp4"), media.mp4Reads);
+        assertEquals(3, remote.loadCount);
+        assertEquals(upload.getConfig().getMainEndSec(), confirmed.getConfig().getMainEndSec());
+    }
+
+    @Test
+    public void prepare_loadsRemoteAndBucketConcurrently() throws Exception {
+        final CyclicBarrier barrier = new CyclicBarrier(2);
+        RemoteConfigState latest = new RemoteConfigState(5, 1000L, "latest-sha",
+                list(item("a.mp3", 1, 100)));
+        RadioUploadPreparer.RemoteSource remote = () -> {
+            barrier.await(5, TimeUnit.SECONDS);
+            return latest;
+        };
+        RadioUploadPreparer.BucketSource bucket = () -> {
+            barrier.await(5, TimeUnit.SECONDS);
+            return new FakeBucket(file("a.mp3", 123L)).listAll();
+        };
+        FakeMedia media = new FakeMedia().putMp3("a.mp3", 1, 100000L);
+        RadioUploadPreparer.Request request = new RadioUploadPreparer.Request(
+                baseConfig(), false, set("a.mp3"));
+
+        RadioUploadPreparer.Result result = RadioUploadPreparer.prepare(
+                remote, bucket, request, media, 2000L, null);
+
+        assertEquals(1, result.getGenerated().getNextVersion() - latest.getVersion());
     }
 
     private static RadioConfig baseConfig() {

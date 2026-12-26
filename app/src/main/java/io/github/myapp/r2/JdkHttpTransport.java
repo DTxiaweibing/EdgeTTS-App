@@ -13,6 +13,7 @@ public final class JdkHttpTransport implements HttpTransport {
     @Override
     public Response request(String method, String url, Map<String, String> headers, byte[] body) throws Exception {
         HttpURLConnection conn = null;
+        boolean reusable = false;
         try {
             conn = (HttpURLConnection) new URL(url).openConnection();
             conn.setRequestMethod(method);
@@ -21,12 +22,23 @@ public final class JdkHttpTransport implements HttpTransport {
             applyHeaders(conn, headers);
             writeBody(conn, body);
             int code = conn.getResponseCode();
-            String text = readAll(responseStream(conn, code));
+            String text;
+            try (InputStream in = responseStream(conn, code)) {
+                text = readAll(in);
+            }
+            reusable = true;
             return new Response(code, text);
         } finally {
-            if (conn != null) {
-                try { conn.disconnect(); } catch (Exception ignored) { }
-            }
+            if (!reusable) closeQuietly(conn);
+        }
+    }
+
+    private static void closeQuietly(HttpURLConnection conn) {
+        if (conn == null) return;
+        try {
+            conn.disconnect();
+        } catch (Exception ignored) {
+            // 失败路径清理连接，不影响原始异常
         }
     }
 

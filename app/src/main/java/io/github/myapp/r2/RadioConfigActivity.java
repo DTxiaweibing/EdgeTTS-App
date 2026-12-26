@@ -48,6 +48,7 @@ public final class RadioConfigActivity extends Activity {
     private String savedCooldownVideo = "";
     private final List<R2Item> mp3Items = new ArrayList<>();
     private final List<R2Item> mp4Items = new ArrayList<>();
+    private final RadioPrepareService prepareService = new RadioPrepareService(OWNER_REPO, LIST_PATH, BRANCH);
     private RadioAudioList audioList;
     private Handler tickerHandler;
     private boolean selectionInitialized;
@@ -180,7 +181,10 @@ public final class RadioConfigActivity extends Activity {
                 credentials = creds;
                 new R2CredentialStore(RadioConfigActivity.this).save(creds);
                 setStatus("R2 已连接");
+                scanR2();
             });
+        } else {
+            scanR2();
         }
     }
 
@@ -209,6 +213,7 @@ public final class RadioConfigActivity extends Activity {
         fillVideoSpinners();
         tickPlayback();
         setStatus("扫描完成 bucket=" + scannedBucket + "，mp3=" + mp3Items.size() + " mp4=" + mp4Items.size());
+        prepareService.prefetchAsync(scannedBucket, mp3Items, credentials, this::setStatus);
     }
 
     private void fillVideoSpinners() {
@@ -286,13 +291,7 @@ public final class RadioConfigActivity extends Activity {
 
     private RadioUploadPreparer.Result doPrepare(RadioUploadPreparer.Request request, String bucket,
             String token, String forceFile, R2Credentials creds) throws Exception {
-        RadioUploadPreparer.RemoteSource remote = () -> new GitHubJsonClient(new JdkHttpTransport(), OWNER_REPO)
-                .load(LIST_PATH, BRANCH, token, nowSec());
-        RadioUploadPreparer.BucketSource bucketSource = () -> RadioBucketScanner.listMedia(new R2Client(creds), bucket);
-        R2RangeReader range = new R2RangeReader(creds);
-        MediaSource media = new R2MediaMetaReader((key, start, end) -> range.read(bucket, key, start, end));
-        long uploadTime = nowSec();
-        return RadioUploadPreparer.prepare(remote, bucketSource, request, media, uploadTime, forceFile);
+        return prepareService.prepare(request, bucket, token, forceFile, creds);
     }
 
     private void showPreview(RadioUploadPreparer.Result prepared) {

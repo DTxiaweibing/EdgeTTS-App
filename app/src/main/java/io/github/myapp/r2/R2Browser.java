@@ -1,6 +1,8 @@
 package io.github.myapp.r2;
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -27,6 +29,9 @@ final class R2Browser {
     private String continuationToken = "";
     private BrowserListener listener;
     private String lastError = "";
+    /** 最近一次成功加载的条目，供新建文件夹做重名检查。 */
+    private List<R2Item> loadedItems = Collections.emptyList();
+    private R2Location loadedLocation = R2Location.root();
 
     /** 默认构造（无状态）；所有状态由调用方驱动。 */
     R2Browser() {
@@ -150,12 +155,17 @@ final class R2Browser {
                 new BackgroundExecutor.SuccessCallback<List<R2Item>>() {
                     @Override
                     public void onSuccess(List<R2Item> items) {
+                        List<R2Item> safe = items == null
+                                ? Collections.<R2Item>emptyList()
+                                : new ArrayList<>(items);
+                        loadedItems = Collections.unmodifiableList(safe);
+                        loadedLocation = target;
                         if (listener == null) {
                             return;
                         }
                         listener.onLoadingChanged(false);
                         listener.onLocationChanged(target);
-                        listener.onItemsLoaded(items);
+                        listener.onItemsLoaded(loadedItems);
                     }
                 },
                 new BackgroundExecutor.FailureCallback() {
@@ -384,23 +394,90 @@ final class R2Browser {
                 });
     }
 
+    /** 当前目录最近一次成功加载的条目；位置未对齐时返回空列表。 */
+    List<R2Item> getItems() {
+        if (!location.equals(loadedLocation)) {
+            return Collections.emptyList();
+        }
+        return loadedItems;
+    }
+
+    /** 校验新建文件夹名：非空、无路径分隔符、不与当前目录已有条目重名。 */
+    String validateFolderName(String rawName) {
+        if (location.isRoot()) {
+            return "请先进入存储桶再新建文件夹";
+        }
+        return R2FolderCreator.validateName(rawName, getItems());
+    }
+
+    /** 在当前目录新建文件夹（零字节对象）；成功后刷新当前目录。 */
+    void createFolder(final String rawName, final R2FolderCreator.Listener listener) {
+        if (client == null) {
+            if (listener != null) {
+                listener.onError("尚未连接对象存储");
+            }
+            return;
+        }
+        String error = validateFolderName(rawName);
+        if (error != null) {
+            if (listener != null) {
+                listener.onError(error);
+            }
+            return;
+        }
+        final R2Client active = client;
+        final R2Location dir = location;
+        final String folderKey = R2FolderCreator.folderKey(dir.getPrefix(), rawName.trim());
+        R2FolderCreator.createFolder(active, dir.getBucket(), folderKey,
+                new R2FolderCreator.Listener() {
+                    @Override
+                    public void onCreated(String key) {
+                        refreshSilently();
+                        if (listener != null) {
+                            listener.onCreated(key);
+                        }
+                    }
+
+                    @Override
+                    public void onError(String message) {
+                        if (listener != null) {
+                            listener.onError(message);
+                        }
+                    }
+                });
+    }
+
     /** 上传到目标位置：先做 9GB 容量检查，再执行上传；完成后刷新当前目录。 */
     void upload(final R2Location target, final String objectKey, final File source,
                 final R2Uploader.Listener listener) {
+        upload(target, objectKey, source, null, listener);
+    }
+
+    /** 带进度的上传重载；进度 0..100 由 R2Uploader 切回主线程回调。 */
+    void upload(final R2Location target, final String objectKey, final File source,
+                final R2Uploader.ProgressListener progress,
+                final R2Uploader.Listener listener) {
         if (client == null) {
+            if (listener != null) {
+                listener.onUploadError("尚未连接对象存储");
+            }
             return;
         }
-        R2Uploader.upload(client, target.getBucket(), objectKey, source,
+        R2Uploader.upload(client, target.getBucket(), objectKey, source, progress,
                 new R2Uploader.Listener() {
                     @Override
                     public void onUploadFinished(String key) {
                         refreshSilently();
-                        listener.onUploadFinished(key);
+                        if (listener != null) {
+                            listener.onUploadFinished(key);
+                        }
                     }
 
                     @Override
                     public void onUploadError(String message) {
-                        listener.onUploadError(message);
+                        if (listener != null) {
+                            listener.onUploadError(message);
+                        }
                     }
                 });
     }

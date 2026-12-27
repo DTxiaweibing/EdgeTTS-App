@@ -27,12 +27,17 @@ public final class R2MediaMetaReader implements MediaSource {
     }
 
     public MediaMeta readMp4(String key, long sizeBytes) {
-        byte[] head = safeRead(key, 0, end(sizeBytes, MP4_HEAD_BYTES));
-        long durationMs = Mp4DurationReader.durationMs(head);
+        long durationMs = -1;
+        if (sizeBytes > 0) {
+            durationMs = Mp4DurationReader.durationMs(sizeBytes, new Mp4DurationReader.RangeReader() {
+                @Override
+                public byte[] read(long start, long endInclusive) {
+                    return safeRead(key, start, Math.min(endInclusive, sizeBytes - 1));
+                }
+            });
+        }
         if (durationMs <= 0) {
-            long tailStart = Math.max(0L, sizeBytes - MP4_TAIL_BYTES);
-            byte[] tail = safeRead(key, tailStart, sizeBytes - 1);
-            durationMs = Mp4DurationReader.durationMs(tail);
+            durationMs = durationFromHeadOrTail(key, sizeBytes);
         }
         if (durationMs <= 0) {
             return new MediaMeta(9999, 0L, "duration<=0: " + key);
@@ -40,10 +45,24 @@ public final class R2MediaMetaReader implements MediaSource {
         return new MediaMeta(9999, durationMs, null);
     }
 
+    private long durationFromHeadOrTail(String key, long sizeBytes) {
+        byte[] head = safeRead(key, 0, end(sizeBytes, MP4_HEAD_BYTES));
+        long durationMs = Mp4DurationReader.durationMs(head);
+        if (durationMs > 0 || sizeBytes <= 0) return durationMs;
+        long tailStart = Math.max(0L, sizeBytes - MP4_TAIL_BYTES);
+        byte[] tail = safeRead(key, tailStart, sizeBytes - 1);
+        return Mp4DurationReader.durationMs(tail);
+    }
+
     private byte[] safeRead(String key, long start, long endInclusive) {
         if (endInclusive < start || sizeUnknown(endInclusive)) return new byte[0];
-        byte[] bytes = source.read(key, start, endInclusive);
-        return bytes == null ? new byte[0] : bytes;
+        try {
+            byte[] bytes = source.read(key, start, endInclusive);
+            return bytes == null ? new byte[0] : bytes;
+        } catch (RuntimeException e) {
+            // 读取失败按拿不到元数据处理，返回未知而不是让页面崩溃
+            return new byte[0];
+        }
     }
 
     private static long end(long sizeBytes, int maxBytes) {

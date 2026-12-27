@@ -35,6 +35,40 @@ public class R2MediaMetaReaderTest {
     }
 
     @Test
+    public void readsFaststartMp4WhoseMoovExceedsHeadWindow() {
+        byte[] moovPayload = join(mvhdV0(1000, 125000), box("free", new byte[400 * 1024]));
+        byte[] file = join(box("ftyp", new byte[]{0, 0, 0, 0}),
+                box("moov", moovPayload),
+                box("mdat", new byte[4096]));
+        R2MediaMetaReader.RangeSource fake = (key, start, end) -> {
+            int from = (int) Math.max(0, start);
+            int to = (int) Math.min(file.length, end + 1);
+            if (from >= to) return new byte[0];
+            byte[] out = new byte[to - from];
+            System.arraycopy(file, from, out, 0, out.length);
+            return out;
+        };
+
+        MediaMeta mp4 = new R2MediaMetaReader(fake).readMp4("v/faststart.mp4", file.length);
+
+        assertEquals(125000L, mp4.getDurationMs());
+        assertNull(mp4.getAnomaly());
+    }
+
+    @Test
+    public void rangeFailureReturnsUnknownInsteadOfCrashing() {
+        R2MediaMetaReader.RangeSource failing = (key, start, end) -> {
+            throw new RuntimeException("network down");
+        };
+
+        MediaMeta mp4 = new R2MediaMetaReader(failing).readMp4("v/bad.mp4", 5000L);
+
+        assertEquals(9999, mp4.getTrack());
+        assertEquals(0L, mp4.getDurationMs());
+        assertEquals("duration<=0: v/bad.mp4", mp4.getAnomaly());
+    }
+
+    @Test
     public void reportsMissingMp3MetaAsAnomaly() {
         R2MediaMetaReader.RangeSource fake = (key, start, end) -> new byte[0];
 
@@ -87,11 +121,12 @@ public class R2MediaMetaReaderTest {
         return out.toByteArray();
     }
 
-    private static byte[] join(byte[] a, byte[] b) {
-        byte[] out = new byte[a.length + b.length];
-        System.arraycopy(a, 0, out, 0, a.length);
-        System.arraycopy(b, 0, out, a.length, b.length);
-        return out;
+    private static byte[] join(byte[]... parts) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        for (byte[] part : parts) {
+            out.writeBytes(part);
+        }
+        return out.toByteArray();
     }
 
     private static byte[] syncSafe(int v) {

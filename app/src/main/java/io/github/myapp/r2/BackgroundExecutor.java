@@ -72,4 +72,11 @@ public final class BackgroundExecutor {
             }
         });
     }
+
+    /** 把一段回调投递回主线程执行（后台任务汇报进度时用）。 */
+    public static void post(Runnable action) {
+        if (action != null) {
+            MAIN_HANDLER.post(action);
+        }
+    }
 }

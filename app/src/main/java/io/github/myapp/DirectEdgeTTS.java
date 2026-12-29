@@ -35,15 +35,9 @@ import io.github.whitemagic2014.tts.bean.Voice;
  */
 public class DirectEdgeTTS {
 
-    private static final byte[] AUDIO_HEADER_MARK = new byte[]{
-		0x50, 0x61, 0x74, 0x68, 0x3a, 0x61, 0x75, 0x64, 0x69, 0x6f, 0x0d, 0x0a
-    };
-
-    private static final String EDGE_URL_BASE =
-	"wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1";
-    private static final String TRUSTED_CLIENT_TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
-    private static final String CHROMIUM_FULL_VERSION = "143.0.3650.75";
-    private static final String SEC_MS_GEC_VERSION = "2-" + CHROMIUM_FULL_VERSION;
+    private static final String EDGE_URL_BASE = EdgeTtsProtocol.EDGE_URL_BASE;
+    private static final String TRUSTED_CLIENT_TOKEN = EdgeTtsProtocol.TRUSTED_CLIENT_TOKEN;
+    private static final String SEC_MS_GEC_VERSION = EdgeTtsProtocol.SEC_MS_GEC_VERSION;
 
     private static final AtomicBoolean cancel = new AtomicBoolean(false);
     public static void cancelSynthesize() { cancel.set(true); }
@@ -161,8 +155,7 @@ public class DirectEdgeTTS {
         try {
             long ticks = EdgeTtsClock.getAdjustedTicks();
             String token = EdgeGec.generateToken(ticks);
-            url = EDGE_URL_BASE + "?TrustedClientToken=" + TRUSTED_CLIENT_TOKEN +
-				"&Sec-MS-GEC=" + token + "&Sec-MS-GEC-Version=" + SEC_MS_GEC_VERSION;
+            url = EdgeTtsProtocol.buildUrl(TRUSTED_CLIENT_TOKEN, token);
             appendLog(edgeLog, "token OK, 本地时间=" + dateToString(new Date()) + ", ticks=" + ticks);
         } catch (Throwable t) {
             url = EDGE_URL_BASE + "?TrustedClientToken=" + TRUSTED_CLIENT_TOKEN;
@@ -204,38 +197,8 @@ public class DirectEdgeTTS {
                     appendLog(edgeLog, "turn.end");
                     done.countDown();
                 } else if (message.contains("Path:audio.metadata")) {
-                    try {
-                        int idx = message.indexOf('{');
-                        if (idx >= 0) {
-                            JSONObject jo = JSON.parseObject(message.substring(idx));
-                            com.alibaba.fastjson.JSONArray arr = jo.getJSONArray("Metadata");
-                            if (arr != null) {
-                                for (int i = 0; i < arr.size(); i++) {
-                                    JSONObject md = arr.getJSONObject(i);
-                                    if ("WordBoundary".equals(md.getString("Type"))) {
-                                        JSONObject data = md.getJSONObject("Data");
-                                        long offMs = data.getLongValue("Offset") / 10000;
-                                        long durMs = data.getLongValue("Duration") / 10000;
-                                        lastWordBoundaries.add(new long[]{offMs, offMs + durMs});
-                                        // Edge 的 metadata：Data.text 是个对象 {Text, Length, BoundaryType}
-                                        String word = null;
-                                        try {
-                                            Object t = data.get("text");
-                                            if (t instanceof com.alibaba.fastjson.JSONObject) {
-                                                word = ((com.alibaba.fastjson.JSONObject) t).getString("Text");
-                                            } else if (t != null) {
-                                                word = String.valueOf(t);
-                                            }
-                                            if (word == null) word = data.getString("Text");
-                                        } catch (Throwable ignored) {}
-                                        lastWordTexts.add(word != null ? word : "");
-                                    }
-                                }
-                            }
-                        }
-                    } catch (Exception e) {
-                        appendLog(edgeLog, "metadata err: " + e.getMessage());
-                    }
+                    // 协议解析共用 EdgeTtsProtocol（对象/字符串文本、Offset/10000 ms）
+                    lastWordBoundaries.addAll(EdgeTtsProtocol.parseWordBoundaries(message, lastWordTexts));
                 }
             }
 
@@ -244,15 +207,7 @@ public class DirectEdgeTTS {
                 if (!connected[0]) return;
                 try {
                     byte[] raw = bytes.array();
-                    int skip = -1;
-                    for (int i = 0; i <= raw.length - AUDIO_HEADER_MARK.length; i++) {
-                        boolean ok = true;
-                        for (int j = 0; j < AUDIO_HEADER_MARK.length; j++) {
-                            if (raw[i + j] != AUDIO_HEADER_MARK[j]) { ok = false; break; }
-                        }
-                        if (ok) { skip = i + AUDIO_HEADER_MARK.length; break; }
-                    }
-                    if (skip == -1) skip = 0;
+                    int skip = EdgeTtsProtocol.audioFrameStart(raw);
                     if (fos == null) fos = new FileOutputStream(outputFile);
                     fos.write(raw, skip, raw.length - skip);
                     fos.flush();
@@ -306,25 +261,12 @@ public class DirectEdgeTTS {
         String dateStr = dateToString(new Date());
         String reqId = UUID.randomUUID().toString().replace("-", "");
 
-        String audioFormat = "X-Timestamp:" + dateStr + "\r\n" +
-			"Content-Type:application/json; charset=utf-8\r\n" +
-			"Path:speech.config\r\n\r\n" +
-			"{\"context\":{\"synthesis\":{\"audio\":{\"metadataoptions\":{" +
-			"\"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"true\"}," +
-			"\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}\n";
+        String audioFormat = EdgeTtsProtocol.buildSpeechConfig(dateStr);
 
-        String ssml = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='" +
-			voice.getLocale() + "'>" +
-			"<voice name='" + voice.getName() + "'>" +
-			"<prosody pitch='+0Hz' rate='" + signedRate(ratePercent)
-			+ "' volume='" + signedVolume(volumePercent) + "'>" +
-			escapeXml(content) +
-			"</prosody></voice></speak>";
+        String ssml = EdgeTtsProtocol.buildSsml(
+            voice.getLocale(), voice.getName(), content, ratePercent);
 
-        String ssmlHeadersPlusData = "X-RequestId:" + reqId + "\r\n" +
-			"Content-Type:application/ssml+xml\r\n" +
-			"X-Timestamp:" + dateStr + "Z\r\n" +
-			"Path:ssml\r\n\r\n" + ssml;
+        String ssmlHeadersPlusData = EdgeTtsProtocol.buildSsmlMessage(reqId, dateStr, ssml);
 
         client.send(audioFormat);
         client.send(ssmlHeadersPlusData);
@@ -394,13 +336,11 @@ public class DirectEdgeTTS {
     }
 
     private static String signedRate(int ratePercent) {
-        return (ratePercent >= 0 ? "+" : "") + ratePercent + "%";
+        return EdgeTtsProtocol.signedRate(ratePercent);
     }
 
     private static String escapeXml(String text) {
-        if (text == null) return "";
-        return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-			.replace("\"", "&quot;").replace("'", "&apos;");
+        return EdgeTtsProtocol.escapeXml(text);
     }
 
     private static String dateToString(Date d) {

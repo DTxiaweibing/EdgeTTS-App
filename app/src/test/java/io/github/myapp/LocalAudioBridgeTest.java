@@ -1,7 +1,8 @@
 package io.github.myapp;
 
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import org.junit.Rule;
@@ -21,6 +22,28 @@ public class LocalAudioBridgeTest {
         };
     }
 
+    /** 逐字节读响应头一行（不能套 BufferedReader：它会预读并吞掉紧随其后的音频体）。 */
+    private static String readLine(InputStream in) throws IOException {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        int c;
+        while ((c = in.read()) != -1) {
+            if (c == '\n') break;
+            if (c != '\r') buf.write(c);
+        }
+        return new String(buf.toByteArray(), StandardCharsets.US_ASCII);
+    }
+
+    private static byte[] readFully(InputStream in, int n) throws IOException {
+        byte[] out = new byte[n];
+        int off = 0;
+        while (off < n) {
+            int r = in.read(out, off, n - off);
+            if (r < 0) break;
+            off += r;
+        }
+        return out;
+    }
+
     @Test public void streamsBytesAsTheyAppendWithHttp10NoLength() throws Exception {
         StreamingBuffer buf = new StreamingBuffer(tmp.newFile("s.mp3"));
         LocalAudioBridge bridge = new LocalAudioBridge(buf, noopListener());
@@ -30,40 +53,25 @@ public class LocalAudioBridgeTest {
             s.getOutputStream().write(("GET /stream.mp3 HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                 + "Connection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
             s.getOutputStream().flush();
-            byte[] part1 = {1, 2, 3, 4};
-            buf.append(part1, 0, part1.length);
-            BufferedReader in = new BufferedReader(
-                new InputStreamReader(s.getInputStream(), StandardCharsets.US_ASCII));
-            String status = in.readLine();
+            InputStream in = s.getInputStream();
+            String status = readLine(in);
             assertEquals("HTTP/1.0 200 OK", status);
             String line;
             boolean hasType = false, hasLen = false;
-            while (!(line = in.readLine()).isEmpty()) {
+            while (!(line = readLine(in)).isEmpty()) {
                 if (line.startsWith("Content-Type: audio/mpeg")) hasType = true;
                 if (line.toLowerCase().startsWith("content-length")) hasLen = true;
             }
             assertTrue(hasType);
             assertFalse(hasLen);
-            byte[] got = new byte[4];
-            int off = 0;
-            while (off < 4) {
-                int n = s.getInputStream().read(got, off, 4 - off);
-                if (n < 0) break;
-                off += n;
-            }
-            assertArrayEquals(part1, got);
+            byte[] part1 = {1, 2, 3, 4};
+            buf.append(part1, 0, part1.length);
+            assertArrayEquals(part1, readFully(in, 4));
             byte[] part2 = {5, 6};
             buf.append(part2, 0, part2.length);
             buf.finish();
-            byte[] rest = new byte[2];
-            off = 0;
-            while (off < 2) {
-                int n = s.getInputStream().read(rest, off, 2 - off);
-                if (n < 0) break;
-                off += n;
-            }
-            assertArrayEquals(part2, rest);
-            assertEquals(-1, s.getInputStream().read()); // EOF closes after finish
+            assertArrayEquals(part2, readFully(in, 2));
+            assertEquals(-1, in.read()); // EOF closes after finish
         } finally {
             bridge.stop();
             buf.close();
@@ -85,15 +93,12 @@ public class LocalAudioBridgeTest {
                 s.getOutputStream().write(("GET /stream.mp3 HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                     + "Range: bytes=1-\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
                 s.getOutputStream().flush();
-                BufferedReader in = new BufferedReader(
-                    new InputStreamReader(s.getInputStream(), StandardCharsets.US_ASCII));
-                assertEquals("HTTP/1.0 200 OK", in.readLine());
+                InputStream in = s.getInputStream();
+                assertEquals("HTTP/1.0 200 OK", readLine(in));
                 String line;
-                while (!(line = in.readLine()).isEmpty()) { /* skip headers */ }
-                assertEquals(9, s.getInputStream().read());
-                assertEquals(8, s.getInputStream().read());
-                assertEquals(7, s.getInputStream().read());
-                assertEquals(-1, s.getInputStream().read());
+                while (!(line = readLine(in)).isEmpty()) { /* skip headers */ }
+                assertArrayEquals(data, readFully(in, 3));
+                assertEquals(-1, in.read());
             }
         } finally {
             bridge.stop();

@@ -205,7 +205,8 @@ Edge 音频为 24kHz / 48kbps CBR → **6000 字节/秒**（`129,600 字节 = 21
 - 取消 `cancel()`（可任意线程调用）：
   - 置 `cancelled` → 当前 `EdgeStreamClient.cancel()` → 中断/等待 worker（后处理步骤间检查 `cancelled` 并提前退出）→
     关写线程 → `bridge.stop()`；
-  - 若尚未 `RECEIVING_DONE`：删除原始临时文件及半成品 → 状态 `CANCELLED` → UI 回 `NONE`；
+  - 若尚未 `RECEIVING_DONE`：删除已落盘的原始缓存及半成品 → 状态 `CANCELLED` → UI 回到未开始播放状态
+    （`AudioState=NONE`、`playerState=IDLE`、进度隐藏、封面停转回正、保存按钮禁用、播放按钮恢复为「播放」）；
   - 若已 `RECEIVING_DONE`/`POST_PROCESSING`：保留完整原始缓存文件，清理半成品 norm/mix 文件，
     以原始缓存调用 `promoteToCached(fallbackRaw=true)`（不加 22ms 延迟补偿、`mixedAudioData=null`）→ `STREAM_CACHED`。
 - 失败 `fail(reason)`：同上清理并删除未完成临时文件 → 状态 `FAILED` → 回调 UI 回 `NONE`。
@@ -311,7 +312,9 @@ Edge 音频为 24kHz / 48kbps CBR → **6000 字节/秒**（`129,600 字节 = 21
 
 - `stopAll()`：`streamingSession.cancel()`（置取消位 → 关 WS → 中断 worker → 关写线程 → `bridge.stop()` → 清理半成品）→
   释放 MediaPlayer → UI 复位。
-  - 尚未收完全部段：删除未完成原始缓存 → `AudioState.NONE`，无可保存/复播内容。
+  - 尚未收完全部段：删除已落盘的全部原始缓存与半成品，**回到未开始播放状态**——`AudioState=NONE`、`playerState=IDLE`、
+    `currentAction=NONE`、`uiBusy=false`、进度条隐藏、封面停转回正、文本框恢复可编辑、保存按钮禁用（无可保存内容）、
+    播放按钮恢复为「播放」（微软直连且文本非空时仍可再点播放重新流式）；状态栏显示「已停止」。
   - 已收完（`RECEIVING_DONE`/`POST_PROCESSING` 中）：保留完整原始缓存，取消后处理并清理半成品，
     回退登记为 `STREAM_CACHED`（纯人声/未校准），可复播/导出。
 - 若已 `STREAM_CACHED` 后点停止：只停播放器，保留处理后的规范文件与 `mixedAudioData`（含响度校准/背景乐，若有），

@@ -216,6 +216,17 @@ public class MainActivity extends Activity {
     private boolean userStopped = false;
     private volatile Thread workerThread;
 
+    // ======================= 流式播放状态 =======================
+    private final StreamingStateMachine streamState = new StreamingStateMachine();
+    private final PlayClickGuard playClickGuard = new PlayClickGuard();
+    private volatile StreamingSession streamingSession;
+    private volatile boolean streamStarting = false;
+    private volatile boolean playingStreamingSource = false;
+    /** 流式起播时的全文快照，后处理/回退登记 audioSourceText 用。 */
+    private String streamingSourceText = null;
+    /** 流式后处理 worker 与 UI 线程（停止回退）互斥用的锁，只包短临界区，不包 ffmpeg。 */
+    private final Object streamPostLock = new Object();
+
     // ======================= 朗读光标跟随 =======================
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     /** true = 试听模式：只更新进度条，不碰 chunks / 不动光标。 */
@@ -244,13 +255,13 @@ public class MainActivity extends Activity {
             try {
                 if (!mediaPlayer.isPlaying()) return;
                 dur = mediaPlayer.getDuration();
-                if (dur <= 0) { uiHandler.postDelayed(this, CURSOR_TICK_MS); return; }
                 rawPos = mediaPlayer.getCurrentPosition();
             } catch (Throwable t) {
                 return;  // MediaPlayer 已 release，安全退出
             }
             int pos = (int) playbackClock.estimate(rawPos,
                 android.os.SystemClock.uptimeMillis());
+            final int effectiveDur = effectiveTotalDurationMs();
 
             // 试听模式：只更新进度条，不访问 chunks
             if (previewMode) {
@@ -274,9 +285,8 @@ public class MainActivity extends Activity {
                             coverClockReady = true;
                             // 起转比音频晚了 pos 毫秒：把剩余时长均分到圈数上，
                             // 放完那一刻正好落在 0°，不用结尾再回正跳一下。
-                            long total = dur;
-                            if ((mergedAudioFile == null || !mergedAudioFile.exists())
-                                    && mergedTotalDurationMs > 0) {
+                            long total = effectiveDur > 0 ? effectiveDur : dur;
+                            if (total <= 0 && mergedTotalDurationMs > 0) {
                                 total = mergedTotalDurationMs;
                             }
                             coverPanel.setSpinForRemaining(total, coverAbsPos(pos));
@@ -294,8 +304,10 @@ public class MainActivity extends Activity {
                 } catch (Throwable ignored) {}
             }
 
-            // 合并播放模式：用 WordBoundary 精确定位 → 滚动 + 高亮
-            if (mergedAudioFile != null && mergedAudioFile.exists()) {
+            // 合并播放模式（本地合并文件或流式会话）：用 WordBoundary 精确定位 → 滚动 + 高亮
+            if (isMergedLikePlayback()) {
+                // 流式会话：把 worker 新收到的词条增量追加到 UI 自己的列表
+                syncStreamingBoundaries();
                 // 原文丢失时文本框里是提示语，不能滚动/高亮（否则提示会被滚走）
                 if (showingLostPlaceholder) {
                     updateProgressForCurrent();
@@ -306,8 +318,8 @@ public class MainActivity extends Activity {
                     // 1. 用当前播放时间找对应的词，拿到精确字符位置
                     int charPos = findCharPosByTime(pos);
                     // 兜底：找不到就用时间比例
-                    if (charPos < 0 && dur > 0) {
-                        charPos = (int) (etInput.getText().length() * ((float) pos / dur));
+                    if (charPos < 0 && effectiveDur > 0) {
+                        charPos = (int) (etInput.getText().length() * ((float) pos / effectiveDur));
                     }
                     android.text.Layout layout = etInput.getLayout();
                     if (layout != null && charPos >= 0) {
@@ -593,15 +605,21 @@ public class MainActivity extends Activity {
 			});
     }
 
-    /** 从 cursorUpdateRunnable 里调，按当前 chunk 偏移算总进度。 */
+    /** 从 cursorUpdateRunnable 里调，按当前 chunk 偏移算总进度；流式用估算总时长动态更新。 */
     private void updateProgressForCurrent() {
         if (mediaPlayer == null) return;
         try {
-            int dur = mediaPlayer.getDuration();
             int pos = mediaPlayer.getCurrentPosition();
-            if (dur <= 0) return;
+            int total = totalPlayDurationMs;
+            if (isStreamingPlayback()) {
+                int est = effectiveTotalDurationMs();
+                if (est > 0) { total = est; totalPlayDurationMs = est; }
+            } else if (total <= 0) {
+                total = effectiveTotalDurationMs();
+            }
+            if (total <= 0) return;
             final int doneMs = prevChunksDurationMs + pos;
-            final int totalMs = Math.max(1, totalPlayDurationMs);
+            final int totalMs = Math.max(1, total);
             uiHandler.post(new Runnable() {
 					@Override public void run() {
 						int p = (int) (1000L * doneMs / totalMs);
@@ -611,6 +629,77 @@ public class MainActivity extends Activity {
 					}
 				});
         } catch (Throwable ignored) {}
+    }
+
+    // ======================= 流式播放辅助 =======================
+
+    private boolean isStreamingPlayback() {
+        return playingStreamingSource && streamingSession != null;
+    }
+
+    private boolean isMergedLikePlayback() {
+        return (mergedAudioFile != null && mergedAudioFile.exists() && mergedAudioFile.length() > 0)
+            || isStreamingPlayback();
+    }
+
+    /** 实际可用的总时长：本地文件用 MediaPlayer 的 duration；流式 -1 时用估算器。 */
+    private int effectiveTotalDurationMs() {
+        int dur = -1;
+        try { if (mediaPlayer != null) dur = mediaPlayer.getDuration(); } catch (Throwable ignored) {}
+        if (dur > 0) return dur;
+        StreamingSession s = streamingSession;
+        if (s != null) {
+            long est = s.estimator().estimatedTotalMs();
+            if (est > 0) return (int) est;
+        }
+        return mergedTotalDurationMs > 0 ? mergedTotalDurationMs : 0;
+    }
+
+    private boolean canStreamCurrentRoute() {
+        String sn = getSelectedShortName();
+        boolean laoxia = WorkshopVoices.shouldUseLaoxia(TtsRouteSettings.isLaoxia(this), sn);
+        boolean workshop = WorkshopVoices.isWorkshopVoice(sn);
+        boolean textEmpty = showingLostPlaceholder || etInput.getText().toString().trim().isEmpty();
+        return streamState.canStreamNow(laoxia, workshop, textEmpty,
+            showingLostPlaceholder, loadedFromLibrary);
+    }
+
+    /** 无音频时按钮仍可点（用来提示老夏线路需先生成）；不代表一定能流式。 */
+    private boolean canTryPlayWithoutAudio() {
+        if (streamState.audioState() != AudioState.NONE) return false;
+        if (showingLostPlaceholder || loadedFromLibrary) return false;
+        return !etInput.getText().toString().trim().isEmpty();
+    }
+
+    /** 状态由 StreamingStateMachine 迁移后统一刷新按钮/禁用态。 */
+    private void setAudioState(AudioState s) {
+        refreshPlayButton();
+        updateUiState(uiBusy);
+    }
+
+    private void finishSynthesizeState(boolean playable) {
+        try {
+            streamState.onSynthesizeDone(playable);
+        } catch (IllegalStateException e) {
+            log("WARN", "合成结束状态迁移失败: " + e.getMessage());
+        }
+        setAudioState(streamState.audioState());
+    }
+
+    /** 流式播放 tick：把会话里新收到的词条增量追加到 UI 线程的 mergedWordBoundaries。 */
+    private void syncStreamingBoundaries() {
+        if (!isStreamingPlayback()) return;
+        StreamingSession s = streamingSession;
+        if (s == null) return;
+        List<long[]> snap = s.wordBoundariesSnapshot();
+        if (snap.size() > mergedWordBoundaries.size()) {
+            for (int i = mergedWordBoundaries.size(); i < snap.size(); i++) {
+                mergedWordBoundaries.add(snap.get(i));
+            }
+        }
+        if (streamState.audioState() == AudioState.STREAMING) {
+            mergedTotalDurationMs = (int) s.estimator().estimatedTotalMs();
+        }
     }
 
     /** 把失败段号拼成 "3,7,12" 这样的字符串，最多列 10 个。 */
@@ -3315,6 +3404,7 @@ public class MainActivity extends Activity {
                         } catch (Exception ignored) {}
                     }
                     chunks.clear();
+                    streamState.onCleared();
                     if (mergedAudioFile != null) {
                         try {
                             if (!workPath.equals(mergedAudioFile.getAbsolutePath())) {
@@ -3466,6 +3556,7 @@ public class MainActivity extends Activity {
                             coverLockedToAudio = false;
                             coverLockedStem = null;
                             coverLockedTextHash = null;
+                            streamState.onImport();
                             updateUiState(false);
                             tvStatus.setText("已导入：" + importedName
                                 + (importedHasLyrics ? " ✓  歌词已填入"
@@ -3611,6 +3702,7 @@ public class MainActivity extends Activity {
         } else {
             tvStatus.setText("就绪 —— 选音色、输文本，然后点「生成语音」");
         }
+        cleanupStreamCacheOnCreate();
         updateUiState(false);
     }
 
@@ -3684,6 +3776,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         saveSession();
+        if (streamingSession != null) streamingSession.cancel();
         stopAll();
         // 释放封面转盘的旋转动画，避免 Activity 销毁后动画仍在跑
         if (coverPanel != null) {
@@ -4389,7 +4482,8 @@ public class MainActivity extends Activity {
         boolean playerOccupied = playerState != PlayerState.IDLE;
         btnStart.setEnabled(!busy && playerState == PlayerState.IDLE);
         btnStop.setEnabled(busy || playerOccupied);
-        btnSave.setEnabled(!busy && playerState == PlayerState.IDLE && !chunks.isEmpty());
+        btnSave.setEnabled(!busy && playerState == PlayerState.IDLE
+            && streamState.canExport());
         btnPreview.setEnabled(!busy && playerState == PlayerState.IDLE);
         btnImportTxt.setEnabled(!busy && playerState == PlayerState.IDLE);
         spinnerVoice.setEnabled(!busy && playerState == PlayerState.IDLE);
@@ -4423,6 +4517,14 @@ public class MainActivity extends Activity {
     private void pausePlayback() {
         MediaPlayer mp = mediaPlayer;
         if (mp == null) {
+            if (streamingSession != null && !userStopped
+                && streamState.audioState() == AudioState.STREAMING) {
+                // 还在连接/桥刚就绪：先记住暂停意图，onPrepared 时不 start
+                setPlayerState(PlayerState.PAUSED);
+                uiHandler.removeCallbacks(cursorUpdateRunnable);
+                tvStatus.setText("已暂停（后台继续缓存）");
+                return;
+            }
             // 播放器对象已经没了（被 stopAll / 出错释放），只能回到初始状态
             setPlayerState(PlayerState.IDLE);
             return;
@@ -4436,8 +4538,9 @@ public class MainActivity extends Activity {
         setPlayerState(PlayerState.PAUSED);
         // 只停光标跟随，保留当前高亮，方便用户知道暂停在哪一句
         uiHandler.removeCallbacks(cursorUpdateRunnable);
-        tvStatus.setText("已暂停 — 点「续播」继续");
-        log("INFO", "播放已暂停" + (mp != null
+        tvStatus.setText(isStreamingPlayback()
+            ? "已暂停（后台继续缓存）" : "已暂停 — 点「续播」继续");
+        log("INFO", "播放已暂停" + (mp != null && playerPrepared
             ? " pos=" + mp.getCurrentPosition() : ""));
     }
 
@@ -4445,6 +4548,12 @@ public class MainActivity extends Activity {
     private void resumePlayback() {
         MediaPlayer mp = mediaPlayer;
         if (mp == null) {
+            if (streamingSession != null && !userStopped) {
+                // 流式连接/桥就绪前就已暂停：继续等 onBridgeReady → onPrepared 再起播
+                setPlayerState(PlayerState.PLAYING);
+                tvStatus.setText("流式加载中…");
+                return;
+            }
             setPlayerState(PlayerState.IDLE);
             startPlaybackNow();
             return;
@@ -4469,9 +4578,9 @@ public class MainActivity extends Activity {
             } catch (Throwable ignored) {}
             setPlayerState(PlayerState.PLAYING);
             startCursorFollow();
-            boolean mergedMode = (mergedAudioFile != null && mergedAudioFile.exists());
+            boolean mergedMode = isMergedLikePlayback();
             if (mergedMode) {
-                tvStatus.setText("朗读中");
+                tvStatus.setText(isStreamingPlayback() ? "流式播放中" : "朗读中");
             } else {
                 tvStatus.setText("朗读 " + (currentPlayIndex + 1) + "/" + chunks.size());
             }
@@ -4562,11 +4671,12 @@ public class MainActivity extends Activity {
                     case PAUSED:  btnPlay.setText("续播"); break;
                     default:      btnPlay.setText("播放"); break;
                 }
-                boolean hasAudio = !chunks.isEmpty()
-                    || (mergedAudioFile != null && mergedAudioFile.exists());
+                AudioState as = streamState.audioState();
+                boolean canPlay = as == AudioState.STREAM_CACHED || as == AudioState.GENERATED
+                    || (as == AudioState.NONE && canTryPlayWithoutAudio());
                 boolean playerOccupied = playerState != PlayerState.IDLE;
-                // 播放/暂停中始终可点（用于暂停、续播）；空闲时只有「不忙 + 有音频」才可点
-                btnPlay.setEnabled(playerOccupied || (!uiBusy && hasAudio && !previewMode));
+                // 播放/暂停中始终可点（用于暂停、续播）；空闲时按显式音频状态判断
+                btnPlay.setEnabled(playerOccupied || (!uiBusy && canPlay && !previewMode));
             }
         };
         if (Looper.myLooper() == Looper.getMainLooper()) r.run();
@@ -5277,6 +5387,12 @@ public class MainActivity extends Activity {
     private void doSynthesize(final String text) {
         // 走合成分支：不再是「加工导入的 MP3」，清掉导入状态
         clearImportedAudioState();
+        try {
+            streamState.onSynthesizeStart();
+        } catch (IllegalStateException e) {
+            log("WARN", "合成开始状态迁移失败: " + e.getMessage());
+        }
+        refreshPlayButton();
         currentAction = StopReason.SYNTHESIZING;
         setInputEditable(false, "生成中");   // 生成期间禁止改文本，否则分段和音频对不上
         final String shortName = getSelectedShortName();
@@ -5320,7 +5436,10 @@ public class MainActivity extends Activity {
 						List<String> pieces = splitTextChecked(text, chunkSize);
 						if (pieces == null) {
 							runOnUiThread(new Runnable() {
-								@Override public void run() { updateUiState(false); }
+								@Override public void run() {
+									finishSynthesizeState(false);
+									updateUiState(false);
+								}
 							});
 							return;
 						}
@@ -5421,15 +5540,16 @@ public class MainActivity extends Activity {
 								log("WARN", "首段无声音，已停止。原因: " + reason);
 								out.delete();
 								chunks.clear();
-								if (!userStopped) {
-									runOnUiThread(new Runnable() {
-											@Override public void run() {
+								runOnUiThread(new Runnable() {
+										@Override public void run() {
+											finishSynthesizeState(false);
+											if (!userStopped) {
 												updateUiState(false);
 												tvStatus.setText("没有声音，已停止：" + reason);
 												showToastLong("第一段没有声音，已停止转换，原因见下方状态栏");
 											}
-										});
-								}
+										}
+									});
 								return;
 							}
 
@@ -5594,12 +5714,14 @@ public class MainActivity extends Activity {
 										} else {
 											tvStatus.setText("生成完成 ✓  共 " + chunks.size() + " 段  —  点「朗读」或「下载」");
 										}
+										finishSynthesizeState(true);
 										updateUiState(false);
 									}
 								});
 						} else {
 							runOnUiThread(new Runnable() {
 									@Override public void run() {
+										finishSynthesizeState(!chunks.isEmpty());
 										updateUiState(false);
 										tvStatus.setText(userStopped ? "已停止" : "无音频生成");
 									}
@@ -5611,7 +5733,10 @@ public class MainActivity extends Activity {
 						// 如果是用户主动停止导致的 interrupt/异常，不再弹错误覆盖 stopAll 的状态条
 						if (userStopped) {
 							log("INFO", "用户主动停止合成，忽略异常: " + t.getClass().getSimpleName());
-							runOnUiThread(new Runnable() { @Override public void run() { updateUiState(false); } });
+							runOnUiThread(new Runnable() { @Override public void run() {
+								finishSynthesizeState(!chunks.isEmpty());
+								updateUiState(false);
+							} });
 							return;
 						}
 						// 识别音色不存在
@@ -5619,6 +5744,7 @@ public class MainActivity extends Activity {
 						if (msg != null && (msg.contains("1007") || msg.contains("语音不存在"))) {
 							runOnUiThread(new Runnable() {
 									@Override public void run() {
+										finishSynthesizeState(!chunks.isEmpty());
 										updateUiState(false);
 										String sn = getSelectedShortName();
 										tvStatus.setText("该音色已下架，请换一个");
@@ -5630,6 +5756,7 @@ public class MainActivity extends Activity {
 						logError("转换失败", t);
 						runOnUiThread(new Runnable() {
 								@Override public void run() {
+									finishSynthesizeState(!chunks.isEmpty());
 									updateUiState(false);
 									tvStatus.setText("转换失败：" + t.getMessage());
 									showToastLong("失败：" + t.getMessage());
@@ -5725,6 +5852,7 @@ public class MainActivity extends Activity {
 
     private void playOne(final File file) {
         previewMode = true;
+        playingStreamingSource = false;
         setPlayerState(PlayerState.IDLE);   // 试听不走播放器三态，按钮保持「播放」
         updateUiState(true);  // 试听播放期间停止按钮可点
         try {
@@ -5793,6 +5921,7 @@ public class MainActivity extends Activity {
 
     private void sequentialPlay() {
         previewMode = false;
+        playingStreamingSource = false;
         currentAction = StopReason.PLAYING;
         setPlayerState(PlayerState.PLAYING);   // 跨段时状态保持 PLAYING
         // 分段播放时用总时长定转速（各段时长已知，提前设好避免开局用错速度）
@@ -5894,9 +6023,29 @@ public class MainActivity extends Activity {
     }
 
     private void replay() {
-        if (chunks.isEmpty()
-            && (mergedAudioFile == null || !mergedAudioFile.exists())) {
-            showToast("没有可播放的音频");
+        if (streamStarting) return;
+        long now = android.os.SystemClock.uptimeMillis();
+        if (!playClickGuard.tryAcquire(now)) return;
+        final AudioState as = streamState.audioState();
+        if (as == AudioState.NONE) {
+            if (canStreamCurrentRoute()) {
+                startStreamingPlayback();
+            } else {
+                String sn = getSelectedShortName();
+                boolean laoxia = WorkshopVoices.shouldUseLaoxia(
+                        TtsRouteSettings.isLaoxia(this), sn)
+                    || WorkshopVoices.isWorkshopVoice(sn);
+                if (laoxia) {
+                    tvStatus.setText("老夏线路暂不支持流式播放，请先点『生成音频』");
+                    showToast("老夏线路暂不支持流式播放，请先点『生成音频』");
+                } else {
+                    showToast("没有可播放的音频");
+                }
+            }
+            return;
+        }
+        if (as == AudioState.STREAMING || as == AudioState.GENERATING) {
+            showToast(as == AudioState.GENERATING ? "正在生成音频…" : "流式加载中…");
             return;
         }
 
@@ -5939,6 +6088,7 @@ public class MainActivity extends Activity {
     /** 真正开始播放。 */
     private void startPlaybackNow() {
         userStopped = false;
+        playingStreamingSource = false;
         // 每次从头播放都重新等「音频时钟走起来」再开转（消除开局回抖）
         coverClockReady = false;
         coverClockStartMs = android.os.SystemClock.uptimeMillis();
@@ -5973,6 +6123,8 @@ public class MainActivity extends Activity {
             ? "mergedAudioFile=null" : mergedAudioFile.getAbsolutePath() + " 存在=" + mergedAudioFile.exists()));
         showToastLong("音频文件已被清理，请重新从音频库选择");
         tvStatus.setText("音频文件已被清理");
+        streamState.onCleared();
+        setAudioState(AudioState.NONE);
         setPlayerState(PlayerState.IDLE);
         updateUiState(false);
     }
@@ -5980,101 +6132,677 @@ public class MainActivity extends Activity {
     /** 播放合并好的完整 mp3（单文件，无间隔）。 */
     private void playMerged(File file) {
         previewMode = false;
+        playingStreamingSource = false;
         currentAction = StopReason.PLAYING;
         setPlayerState(PlayerState.PLAYING);   // 按钮变「暂停」
         updateUiState(true);
         try {
-            if (mediaPlayer != null) { try { mediaPlayer.release(); } catch (Exception ignored) {} mediaPlayer = null; }
+            releasePlayerQuietly();
             playerPrepared = false;
             mediaPlayer = new MediaPlayer();
             mediaPlayer.setDataSource(file.getAbsolutePath());
-            mediaPlayer.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
-                    @Override public void onPrepared(MediaPlayer mp) {
-                        log("INFO", "合并onPrepared 收到：时长=" + mp.getDuration());
-                        if (userStopped) return;
-                        playerPrepared = true;
-                        applyVolumeToPlayer();
-                        // 准备阶段用户就点了暂停：不 start，等「续播」
-                        if (playerState == PlayerState.PAUSED) {
-                            startProgress((int) mp.getDuration(), 0);
-                            tvStatus.setText("已暂停 — 点「续播」继续");
-                            log("INFO", "prepare 完成时处于暂停态，等待续播");
-                            return;
-                        }
-                        // 按整首歌的真实时长定封面转速，播完正好回正
-                        setCoverSpinByDuration(mp.getDuration());
-                        // 把封面钉回 0° 再开始转：
-                        // setPlayerState(PLAYING) 在 prepare 之前就触发了旋转，
-                        // 若不管它，封面会「抢跑」一小段，歌放完就停在几度上。
-                        // 这里在音频真正开始的那一刻重新计时，末尾才能精确回正。
-                        log("COVER", "合并onPrepared: 时长=" + mp.getDuration()
-                            + " 钉前角=" + (coverPanel != null ? coverPanel.debugAngle() : -1));
-                        // 音频时钟走起来之前封面不转（pos 恒 0 时校正会拽回 → 开局回抖）
-                        coverClockReady = false;
-                        coverClockStartMs = android.os.SystemClock.uptimeMillis();
-                        if (coverPanel != null) {
-                            coverPanel.resetRotation();
-                        }
-                        mp.start();
-                        updateCoverRotation();   // 时钟未就绪，这里不会开转；由 ticker 就绪后开转
-                        log("COVER", "合并onPrepared: mp.start() 已执行, 角="
-                            + (coverPanel != null ? coverPanel.debugAngle() : -1));
-                        log("INFO", "开始播放：时长=" + mp.getDuration() + "ms，"
-                            + "WordBoundary=" + mergedWordBoundaries.size() + " 个，"
-                            + "音频=" + file.getName() + "，文本=" + etInput.getText().length() + " 字");
-                        if (mergedWordBoundaries.isEmpty()) {
-                            log("WARN", "⚠ WordBoundary 为空 → 高亮只能靠时间比例，可能不准");
-                        }
-                        tvStatus.setText("朗读中");
-                        startProgress((int) mp.getDuration(), 0);
-                        startCursorFollow();
-                    }
-                });
-            mediaPlayer.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
-                    @Override public void onCompletion(MediaPlayer mp) {
-                        stopCursorFollow();
-                        if (userStopped) return;
-                        currentAction = StopReason.NONE;
-                        runOnUiThread(new Runnable() {
-                                @Override public void run() {
-                                    // 自然播放完成 → 回到初始状态，按钮变回「播放」
-                                    setPlayerState(PlayerState.IDLE);
-                                    // 自然播完 → 封面强制回到开始朝向（0°）。
-                                    // 退后台时动画帧冻结、音频照常走，回前台往往已播完，
-                                    // 播放器 stopRotation 定格的是冻结瞬间的任意角度（曾出现 90°）。
-                                    if (coverPanel != null) coverPanel.resetRotation();
-                                    tvStatus.setText("全部朗读完成 ✓");
-                                    hideProgress();
-                                    updateUiState(false);
-                                }
-                            });
-                    }
-                });
-            mediaPlayer.setOnErrorListener(new MediaPlayer.OnErrorListener() {
-                    @Override public boolean onError(MediaPlayer mp, int what, int extra) {
-                        log("ERROR", "MediaPlayer 错误：what=" + what + "，extra=" + extra
-                            + "，文件=" + file.getAbsolutePath()
-                            + "，存在=" + file.exists() + "，大小=" + file.length());
-                        stopCursorFollow();
-                        userStopped = true;
-                        currentAction = StopReason.NONE;
-                        runOnUiThread(new Runnable() {
-                                @Override public void run() {
-                                    setPlayerState(PlayerState.IDLE);
-                                    tvStatus.setText("播放错误，已停止（" + what + "/" + extra + "）");
-                                    hideProgress();
-                                    updateUiState(false);
-                                }
-                            });
-                        return true;
-                    }
-                });
+            attachMergedPlayerListeners(mediaPlayer, false);
             mediaPlayer.prepareAsync();
         } catch (Throwable t) {
             logError("playMerged", t);
             setPlayerState(PlayerState.IDLE);
             tvStatus.setText("播放失败：" + t.getMessage());
             updateUiState(false);
+        }
+    }
+
+    /** 释放当前 MediaPlayer（先摘 listener 再 stop/release），不碰 UI 状态字段以外的逻辑。 */
+    private void releasePlayerQuietly() {
+        MediaPlayer old = mediaPlayer;
+        mediaPlayer = null;
+        playerPrepared = false;
+        if (old == null) return;
+        try {
+            old.setOnCompletionListener(null);
+            old.setOnErrorListener(null);
+            old.setOnPreparedListener(null);
+            try { old.stop(); } catch (Throwable ignored) {}
+            old.release();
+        } catch (Throwable t) {
+            log("WARN", "释放 MediaPlayer 失败: " + t.getMessage());
+        }
+    }
+
+    /**
+     * playMerged（本地规范文件）与 startStreamingPlayer（本地 HTTP 桥）共用的播放监听。
+     * 只有数据源与时长来源不同：streaming=true 时时长走 effectiveTotalDurationMs 的估算。
+     */
+    private void attachMergedPlayerListeners(final MediaPlayer mp, final boolean streaming) {
+        mp.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+            @Override public void onPrepared(MediaPlayer p) {
+                if (userStopped || p != mediaPlayer) return;
+                playerPrepared = true;
+                applyVolumeToPlayer();
+                // 准备阶段用户就点了暂停：不 start，等「续播」
+                if (playerState == PlayerState.PAUSED) {
+                    startProgress(effectiveTotalDurationMs(), 0);
+                    tvStatus.setText(streaming ? "已暂停（后台继续缓存）" : "已暂停 — 点「续播」继续");
+                    log("INFO", "prepare 完成时处于暂停态，等待续播");
+                    return;
+                }
+                int dur0 = effectiveTotalDurationMs();
+                if (!streaming) setCoverSpinByDuration(dur0);
+                log("COVER", (streaming ? "流式" : "合并") + "onPrepared: 时长=" + dur0
+                    + " 钉前角=" + (coverPanel != null ? coverPanel.debugAngle() : -1));
+                // 把封面钉回 0° 再开始转；音频时钟走起来之前封面不转（等 ticker 就绪）
+                coverClockReady = false;
+                coverClockStartMs = android.os.SystemClock.uptimeMillis();
+                if (coverPanel != null) coverPanel.resetRotation();
+                p.start();
+                updateCoverRotation();
+                startProgress(dur0, 0);
+                startCursorFollow();
+                tvStatus.setText(streaming ? "流式播放中" : "朗读中");
+                log("INFO", (streaming ? "流式" : "合并") + "开始播放：时长=" + dur0 + "ms，"
+                    + "WordBoundary=" + mergedWordBoundaries.size() + " 个");
+            }
+        });
+        mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+            @Override public void onCompletion(MediaPlayer p) {
+                if (p != mediaPlayer) return;
+                stopCursorFollow();
+                if (userStopped) return;
+                currentAction = StopReason.NONE;
+                onMergedPlaybackCompleted(streaming);
+            }
+        });
+        mp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+            @Override public boolean onError(MediaPlayer p, final int what, final int extra) {
+                log("ERROR", "MediaPlayer 错误(" + (streaming ? "流式" : "本地") + ")：what="
+                    + what + "，extra=" + extra);
+                if (p != mediaPlayer || userStopped) return true;
+                stopCursorFollow();
+                if (streaming) {
+                    onStreamingPlayerError(what, extra);
+                } else {
+                    userStopped = true;
+                    currentAction = StopReason.NONE;
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            setPlayerState(PlayerState.IDLE);
+                            tvStatus.setText("播放错误，已停止（" + what + "/" + extra + "）");
+                            hideProgress();
+                            updateUiState(false);
+                        }
+                    });
+                }
+                return true;
+            }
+        });
+    }
+
+    /** 合并/流式播放自然结束的 UI 收尾。 */
+    private void onMergedPlaybackCompleted(final boolean streaming) {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (!streaming) {
+                    setPlayerState(PlayerState.IDLE);
+                    if (coverPanel != null) coverPanel.resetRotation();
+                    tvStatus.setText("全部朗读完成 ✓");
+                    hideProgress();
+                    updateUiState(false);
+                    return;
+                }
+                setPlayerState(PlayerState.IDLE);
+                if (coverPanel != null) coverPanel.resetRotation();
+                hideProgress();
+                boolean stillProcessing = streamState.audioState() == AudioState.STREAMING;
+                if (stillProcessing) {
+                    // 后处理还没完成：保持 busy 防误触，完成后注册回调再解锁保存
+                    tvStatus.setText("全部朗读完成 ✓");
+                    updateUiState(true);
+                    return;
+                }
+                StreamingSession done = streamingSession;
+                streamingSession = null;
+                playingStreamingSource = false;
+                if (done != null) done.cancel(); // 已播完：关桥/缓冲，不删 raw
+                tvStatus.setText(streamState.audioState() == AudioState.STREAM_CACHED
+                    ? "全部朗读完成 ✓ 已缓存，可保存" : "全部朗读完成 ✓");
+                updateUiState(false);
+            }
+        });
+    }
+
+    /** 流式播放器出错：取消会话（未收完删残片 / 已收完回退 raw），复位 UI；后处理若已 COMPLETED 保留规范文件。 */
+    private void onStreamingPlayerError(final int what, final int extra) {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                StreamingSession s = streamingSession;
+                StreamState st = streamState.streamState();
+                streamingSession = null;
+                playingStreamingSource = false;
+                userStopped = true;
+                if (s != null) {
+                    boolean wasCompleted = st == StreamState.COMPLETED;
+                    s.cancel();
+                    if (wasCompleted) {
+                        // 规范文件与 STREAM_CACHED 保留，只停播放器
+                    } else {
+                        markMainStreamFailed(st);
+                        File raw = s.rawFile();
+                        if (raw != null && raw.exists()) raw.delete();
+                        deleteStreamNormTemps();
+                    }
+                }
+                releasePlayerQuietly();
+                setPlayerState(PlayerState.IDLE);
+                hideProgress();
+                stopCursorFollow();
+                if (coverPanel != null) coverPanel.resetRotation();
+                currentAction = StopReason.NONE;
+                tvStatus.setText("播放错误，已停止");
+                updateUiState(false);
+            }
+        });
+    }
+
+    /** 把主状态机从（可能已 RECEIVING_DONE 的）流式阶段规整为 FAILED/NONE；已终态则不动。 */
+    private void markMainStreamFailed(StreamState st) {
+        try {
+            if (st == StreamState.RECEIVING_DONE) {
+                streamState.markPostProcessing();
+                st = streamState.streamState();
+            }
+            if (st == StreamState.CONNECTING || st == StreamState.RECEIVING
+                || st == StreamState.POST_PROCESSING) {
+                streamState.markFailed();
+            }
+        } catch (IllegalStateException e) {
+            log("WARN", "流式失败状态迁移异常: " + e.getMessage());
+        }
+    }
+
+    private void deleteStreamNormTemps() {
+        try {
+            File[] files = getCacheDir().listFiles();
+            if (files == null) return;
+            for (File f : files) {
+                String n = f.getName();
+                if (n.startsWith("edge_stream_") && n.endsWith("_norm.mp3")) f.delete();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    // ======================= 流式播放入口与后处理 =======================
+
+    /** 无音频时点「播放」→ 微软直连流式起播（边收边播）。只在 UI 线程调用。 */
+    private void startStreamingPlayback() {
+        if (streamStarting) return;
+        final String text = etInput.getText().toString();
+        if (text.trim().isEmpty() || showingLostPlaceholder) {
+            showToast("请先输入或导入文本");
+            return;
+        }
+        streamStarting = true;
+        try {
+            cancelStreamingSessionIfAny();
+            final String shortName = getSelectedShortName();
+            final io.github.whitemagic2014.tts.bean.Voice voice = findVoiceByName(shortName);
+            List<String> pieces = splitTextChecked(text, MAX_CHUNK_SIZE);
+            if (pieces == null || pieces.isEmpty()) return;
+            clearAudioModelForStreaming();
+            userStopped = false;
+            previewMode = false;
+            streamingSourceText = text;
+            audioSourceText = text;
+            streamState.markConnecting();
+            setAudioState(AudioState.STREAMING);
+            currentAction = StopReason.PLAYING;
+            setPlayerState(PlayerState.PLAYING);
+            updateUiState(true);
+            tvStatus.setText("流式加载中…");
+            StreamUiListener lis = new StreamUiListener();
+            StreamingSession session = new StreamingSession(getCacheDir(), voice.getLocale(),
+                voice.getName(), ratePercent, text, pieces, 20000,
+                EdgeStreamClient.DEFAULT_FACTORY, lis);
+            lis.bind(session);
+            streamingSession = session;
+            session.start();
+            if (streamingSession == session) streamState.markReceiving();
+            log("STREAM", "流式会话已启动：" + pieces.size() + " 段，"
+                + voice.getLocale() + "/" + voice.getName());
+        } catch (Throwable t) {
+            logError("启动流式播放失败", t);
+            handleStreamingStartFailed(t);
+        } finally {
+            streamStarting = false;
+        }
+    }
+
+    /** 进流式前清掉旧的批量/导入音频模型（旧文件一并删，状态已不是可播）。 */
+    private void clearAudioModelForStreaming() {
+        List<Chunk> old = new ArrayList<Chunk>(chunks);
+        chunks.clear();
+        for (Chunk c : old) {
+            try { if (c.audioFile != null) c.audioFile.delete(); } catch (Throwable ignored) {}
+        }
+        failedSegments.clear();
+        mergedAudioFile = null;
+        mergedWordBoundaries.clear();
+        mergedTotalDurationMs = 0;
+        mixedAudioData = null;
+        hasExactWordMap = false;
+        currentPlayIndex = 0;
+        prevPlayedMs = 0;
+    }
+
+    /** 取消残留流式会话并释放旧播放器（重复点播放先断旧流再启新流）。 */
+    private void cancelStreamingSessionIfAny() {
+        StreamingSession old = streamingSession;
+        streamingSession = null;
+        playingStreamingSource = false;
+        if (old != null) {
+            old.cancel();
+            try {
+                StreamState cur = streamState.streamState();
+                if (cur == StreamState.CONNECTING || cur == StreamState.RECEIVING) {
+                    streamState.markCancelled(false);
+                } else if (cur == StreamState.RECEIVING_DONE
+                    || cur == StreamState.POST_PROCESSING) {
+                    streamState.markCancelled(true);
+                }
+            } catch (IllegalStateException e) {
+                log("WARN", "取消旧流式会话状态迁移异常: " + e.getMessage());
+            }
+        }
+        releasePlayerQuietly();
+    }
+
+    private void handleStreamingStartFailed(Throwable t) {
+        StreamingSession s = streamingSession;
+        if (s != null) {
+            streamingSession = null;
+            s.cancel();
+        }
+        playingStreamingSource = false;
+        releasePlayerQuietly();
+        markMainStreamFailed(streamState.streamState());
+        setPlayerState(PlayerState.IDLE);
+        hideProgress();
+        stopCursorFollow();
+        if (coverPanel != null) coverPanel.resetRotation();
+        currentAction = StopReason.NONE;
+        String why = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+        tvStatus.setText("流式播放失败：" + why);
+        showToastLong("流式播放失败：" + why);
+        updateUiState(false);
+    }
+
+    /** onBridgeReady 后创建 MediaPlayer 指向本地 127.0.0.1 桥 URL 并 prepareAsync。 */
+    private void startStreamingPlayer(final String url) {
+        previewMode = false;
+        currentAction = StopReason.PLAYING;
+        playingStreamingSource = true;
+        // 连接阶段用户可能已按了暂停：保留 PAUSED，onPrepared 时不 start
+        if (playerState != PlayerState.PAUSED) setPlayerState(PlayerState.PLAYING);
+        updateUiState(true);
+        try {
+            releasePlayerQuietly();
+            MediaPlayer mp = new MediaPlayer();
+            mediaPlayer = mp;
+            mp.setDataSource(url);
+            attachMergedPlayerListeners(mp, true);
+            mp.prepareAsync();
+            tvStatus.setText("流式缓冲中…");
+            log("STREAM", "MediaPlayer 已指向本地桥：" + url);
+        } catch (Throwable t) {
+            logError("startStreamingPlayer", t);
+            onStreamingPlayerError(-1, -1);
+        }
+    }
+
+    /** 会话语义回调 → 全部投递到 UI 线程，并校验回调仍属于当前会话（防旧会话串台）。 */
+    private final class StreamUiListener implements StreamingSession.Listener {
+        private volatile StreamingSession owner;
+        void bind(StreamingSession s) { owner = s; }
+
+        @Override public void onBridgeReady(final String url) {
+            final StreamingSession s = owner;
+            uiHandler.post(new Runnable() { @Override public void run() {
+                if (s == null || streamingSession != s || s.isCancelled()) return;
+                startStreamingPlayer(url);
+            }});
+        }
+        @Override public void onSegmentStarted(final int index, final int total) {
+            final StreamingSession s = owner;
+            uiHandler.post(new Runnable() { @Override public void run() {
+                if (s == null || streamingSession != s || s.isCancelled()) return;
+                tvStatus.setText("流式加载中… " + (index + 1) + "/" + total);
+            }});
+        }
+        @Override public void onAllSegmentsReceived() {
+            final StreamingSession s = owner;
+            uiHandler.post(new Runnable() { @Override public void run() {
+                if (s == null || streamingSession != s) return;
+                startStreamPostProcessing(s);
+            }});
+        }
+        @Override public void onCancelledBeforeReceived() {
+            final StreamingSession s = owner;
+            uiHandler.post(new Runnable() { @Override public void run() {
+                resetAfterStreamCancel(s);
+            }});
+        }
+        @Override public void onFailed(final String reason) {
+            final StreamingSession s = owner;
+            uiHandler.post(new Runnable() { @Override public void run() {
+                showStreamFailed(s, reason);
+            }});
+        }
+        @Override public void onLog(String msg) { log("STREAM", msg); }
+    }
+
+    private void resetAfterStreamCancel(StreamingSession s) {
+        if (s == null || s != streamingSession) return;
+        streamingSession = null;
+        streamStarting = false;
+        playingStreamingSource = false;
+        try {
+            StreamState cur = streamState.streamState();
+            if (cur == StreamState.CONNECTING || cur == StreamState.RECEIVING) {
+                streamState.markCancelled(false);
+            }
+        } catch (IllegalStateException e) {
+            log("WARN", "流式取消状态迁移异常: " + e.getMessage());
+        }
+        releasePlayerQuietly();
+        setPlayerState(PlayerState.IDLE);
+        hideProgress();
+        stopCursorFollow();
+        if (coverPanel != null) coverPanel.resetRotation();
+        currentAction = StopReason.NONE;
+        updateUiState(false);
+        tvStatus.setText("已停止");
+    }
+
+    private void showStreamFailed(StreamingSession s, String reason) {
+        if (s == null || s != streamingSession) return;
+        streamingSession = null;
+        playingStreamingSource = false;
+        releasePlayerQuietly();
+        markMainStreamFailed(streamState.streamState());
+        setPlayerState(PlayerState.IDLE);
+        hideProgress();
+        stopCursorFollow();
+        if (coverPanel != null) coverPanel.resetRotation();
+        currentAction = StopReason.NONE;
+        tvStatus.setText("流式播放失败：" + reason);
+        showToastLong("流式播放失败：" + reason);
+        updateUiState(false);
+    }
+
+    /**
+     * stopAll 用：停会话（断 WS/关桥）。已收完（RECEIVING_DONE/POST_PROCESSING）→ 保留完整 raw
+     * 并回退登记为 STREAM_CACHED；未收完 → 会话已删残片，回 NONE。返回是否回退成了可导出的缓存。
+     */
+    private boolean stopStreamingSessionForStop() {
+        StreamingSession s = streamingSession;
+        if (s == null) return false;
+        StreamState before = streamState.streamState();
+        boolean received = s.isAllReceived();
+        s.cancel();
+        if (before == StreamState.COMPLETED) {
+            streamingSession = null;
+            return false;
+        }
+        if (received) {
+            promoteRawFallback(s);
+            return streamState.audioState() == AudioState.STREAM_CACHED;
+        }
+        // 未收完停止：会话已删残片，主状态同步回 NONE/CANCELLED，否则按钮会卡在流式态
+        try {
+            StreamState now = streamState.streamState();
+            if (now == StreamState.CONNECTING || now == StreamState.RECEIVING) {
+                streamState.markCancelled(false);
+            }
+        } catch (IllegalStateException e) {
+            log("WARN", "停止流式状态迁移异常: " + e.getMessage());
+        }
+        streamingSession = null;
+        return false;
+    }
+
+    /**
+     * 已收完的流式缓存回退登记：raw = 规范文件（未校准、纯人声，不加 22ms）。
+     * 仅在 s == streamingSession 且主状态在 RECEIVING_DONE/POST_PROCESSING 时执行（幂等）。
+     */
+    private void promoteRawFallback(StreamingSession s) {
+        if (s == null || s != streamingSession) return;
+        StreamState st = streamState.streamState();
+        try {
+            if (st == StreamState.CONNECTING) {
+                streamState.markReceiving();
+                st = streamState.streamState();
+            }
+            if (st == StreamState.RECEIVING) {
+                streamState.markReceivingDone();
+                st = streamState.streamState();
+            }
+        } catch (IllegalStateException e) {
+            log("WARN", "回退状态迁移异常: " + e.getMessage());
+            return;
+        }
+        if (st != StreamState.RECEIVING_DONE && st != StreamState.POST_PROCESSING) return;
+        File raw = s.rawFile();
+        if (raw == null || !raw.exists() || raw.length() == 0) {
+            log("WARN", "流式原始缓存不存在，无法回退登记");
+            streamingSession = null;
+            playingStreamingSource = false;
+            return;
+        }
+        synchronized (streamPostLock) {
+            mergedAudioFile = raw;
+            List<long[]> copy = s.wordBoundariesSnapshot();
+            mergedWordBoundaries.clear();
+            for (long[] e : copy) mergedWordBoundaries.add(e);
+            mergedTotalDurationMs = (int) s.estimator().completedMs();
+            chunks.clear();
+            chunks.add(new Chunk(raw, streamingSourceText, 0));
+            audioSourceText = streamingSourceText;
+            hasExactWordMap = true;
+            mixedAudioData = null;
+            failedSegments.clear();
+            try {
+                streamState.markCancelled(true);
+            } catch (IllegalStateException e) {
+                log("WARN", "回退取消状态迁移异常: " + e.getMessage());
+            }
+        }
+        streamingSession = null;
+        playingStreamingSource = false;
+        updateUiState(false);
+        if (playerState == PlayerState.IDLE) {
+            tvStatus.setText("流式接收完成 ✓ 已缓存（未校准/纯人声），可保存");
+        }
+    }
+
+    /**
+     * 全部段已收完 → 标记后处理并启动后台线程：响度校准 → 规范文件 +22ms 补偿 →
+     * mixNowIntoMemory 预混背景乐 → 完成后 markCompleted 并回 UI 线程登记标准模型。
+     */
+    private void startStreamPostProcessing(final StreamingSession session) {
+        if (session == null || session != streamingSession || session.isCancelled()) return;
+        StreamState st = streamState.streamState();
+        if (st == StreamState.CANCELLED || st == StreamState.FAILED || st == StreamState.COMPLETED) return;
+        try {
+            if (st == StreamState.CONNECTING) {
+                streamState.markReceiving();
+                st = streamState.streamState();
+            }
+            if (st == StreamState.RECEIVING) {
+                streamState.markReceivingDone();
+                st = streamState.streamState();
+            }
+            if (st == StreamState.RECEIVING_DONE) {
+                streamState.markPostProcessing();
+            } else {
+                log("WARN", "后处理启动时状态异常: " + st);
+                return;
+            }
+        } catch (IllegalStateException e) {
+            log("WARN", "后处理状态迁移异常: " + e.getMessage());
+            return;
+        }
+        refreshPlayButton();
+        log("STREAM", "全部段接收完成 → 开始流式后处理");
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() { runStreamPostProcessing(session); }
+        }, "StreamPost-worker");
+        t.start();
+    }
+
+    private boolean isStreamPostAborted(StreamingSession session) {
+        if (session == null || session.isCancelled()) return true;
+        if (streamingSession != session) return true;
+        if (Thread.currentThread().isInterrupted()) return true;
+        StreamState st = streamState.streamState();
+        return st == StreamState.CANCELLED || st == StreamState.FAILED;
+    }
+
+    private static void deleteQuietly(File f) {
+        try { if (f != null && f.exists()) f.delete(); } catch (Throwable ignored) {}
+    }
+
+    private void postRawFallback(final StreamingSession session) {
+        uiHandler.post(new Runnable() {
+            @Override public void run() { promoteRawFallback(session); }
+        });
+    }
+
+    /** 后台线程：流式完整 raw 的响度校准与背景乐预混（与批量生成同链）。 */
+    private void runStreamPostProcessing(final StreamingSession session) {
+        final File raw = session.rawFile();
+        final File norm = new File(getCacheDir(),
+            "edge_stream_" + System.currentTimeMillis() + "_norm.mp3");
+        if (raw == null || !raw.exists() || raw.length() == 0) {
+            if (!isStreamPostAborted(session)) {
+                final StreamingSession s = session;
+                uiHandler.post(new Runnable() {
+                    @Override public void run() { showStreamFailed(s, "流式缓存文件缺失"); }
+                });
+            }
+            return;
+        }
+        LoudnessNormalizer.Result ln = null;
+        try {
+            ln = LoudnessNormalizer.normalize(raw, norm);
+        } catch (Throwable t) {
+            logError("流式响度校准异常", t);
+        }
+        boolean normalized = ln != null && ln.ok && ln.output != null
+            && ln.output.exists() && ln.output.length() > 0;
+        if (!normalized) deleteQuietly(norm);
+        if (isStreamPostAborted(session)) {
+            deleteQuietly(norm);
+            postRawFallback(session);
+            return;
+        }
+        log(normalized ? "INFO" : "WARN", "流式响度校准" + (normalized ? "完成：" + ln.message
+            : "未生效，使用未校准音频（" + (ln == null ? "null" : ln.message) + "）"));
+        final File canonical = normalized ? norm : raw;
+        final List<long[]> boundaries = session.wordBoundariesSnapshot();
+        if (normalized) {
+            for (long[] e : boundaries) {
+                e[0] += LoudnessNormalizer.REENCODE_DELAY_MS;
+                e[1] += LoudnessNormalizer.REENCODE_DELAY_MS;
+            }
+        }
+        synchronized (streamPostLock) {
+            if (isStreamPostAborted(session)) {
+                deleteQuietly(norm);
+                postRawFallback(session);
+                return;
+            }
+            mergedAudioFile = canonical;
+        }
+        try {
+            mixNowIntoMemory();
+        } catch (Throwable t) {
+            logError("流式预混音异常", t);
+            mixedAudioData = null;
+        }
+        synchronized (streamPostLock) {
+            if (isStreamPostAborted(session)) {
+                mixedAudioData = null;
+                deleteQuietly(norm);
+                postRawFallback(session);
+                return;
+            }
+            try {
+                streamState.markCompleted();
+            } catch (IllegalStateException e) {
+                log("WARN", "流式完成状态迁移异常: " + e.getMessage());
+                mixedAudioData = null;
+                deleteQuietly(norm);
+                return;
+            }
+        }
+        log("INFO", "流式后处理完成：normalized=" + normalized
+            + " 规范文件=" + canonical.getName());
+        uiHandler.post(new Runnable() {
+            @Override public void run() {
+                postCompleteOnUi(session, canonical, boundaries);
+            }
+        });
+    }
+
+    /** 后处理完成 → UI 线程登记标准模型（mergedAudioFile/占位 Chunk/映射/时长），解锁导出。 */
+    private void postCompleteOnUi(final StreamingSession session, final File canonical,
+                                  final List<long[]> boundaries) {
+        if (streamState.streamState() != StreamState.COMPLETED) return;
+        synchronized (streamPostLock) {
+            mergedWordBoundaries.clear();
+            for (long[] e : boundaries) mergedWordBoundaries.add(e);
+            long probed = probeAudioDurationMs(canonical.getAbsolutePath());
+            mergedTotalDurationMs = probed > 0
+                ? (int) probed : (int) session.estimator().completedMs();
+            chunks.clear();
+            chunks.add(new Chunk(canonical, streamingSourceText, 0));
+            audioSourceText = streamingSourceText;
+            hasExactWordMap = true;
+            failedSegments.clear();
+        }
+        boolean idle = playerState == PlayerState.IDLE;
+        if (idle) {
+            if (streamingSession == session) releaseStreamingSessionAfterComplete(session);
+            updateUiState(false);
+            tvStatus.setText("流式接收完成 ✓ 已缓存，可保存");
+        } else {
+            updateUiState(false);
+            if (playerState == PlayerState.PAUSED) {
+                tvStatus.setText("已暂停 — 点「续播」继续");
+            }
+            log("INFO", "流式后处理完成，当前仍在播放/暂停，保留播放状态");
+        }
+    }
+
+    private void releaseStreamingSessionAfterComplete(StreamingSession session) {
+        if (session == null) return;
+        if (streamingSession == session) streamingSession = null;
+        playingStreamingSource = false;
+        session.cancel(); // 已收完：只关桥/缓冲，不删 raw，不回调 onCancelledBeforeReceived
+    }
+
+    /** 启动时清理上次残留的流式临时文件（重启后状态从 NONE 开始，缓存不跨进程复用）。 */
+    private void cleanupStreamCacheOnCreate() {
+        try {
+            File dir = new File(getCacheDir(), "tts_stream");
+            File[] fs = dir.listFiles();
+            if (fs != null) {
+                for (File f : fs) {
+                    String n = f.getName();
+                    if (n.startsWith("stream_") && n.endsWith(".mp3")) f.delete();
+                }
+            }
+            deleteStreamNormTemps();
+        } catch (Throwable t) {
+            log("WARN", "清理流式临时文件失败: " + t.getMessage());
         }
     }
 
@@ -6090,6 +6818,12 @@ public class MainActivity extends Activity {
         hideProgress();
         DirectEdgeTTS.cancelSynthesize();  // 立刻关 WebSocket
         LaoxiaTtsClient.cancel();          // 立刻断开老夏线路请求/等待
+        boolean wasStreaming = streamingSession != null;
+        boolean streamPromoted = stopStreamingSessionForStop();
+        playingStreamingSource = false;
+        if (coverPanel != null) {
+            try { coverPanel.resetRotation(); } catch (Throwable ignored) {}
+        }
         // 先清 listener 再 stop + release，避免 stop() 触发 onCompletion 串进来
         try {
             if (mediaPlayer != null) {
@@ -6107,18 +6841,24 @@ public class MainActivity extends Activity {
         // 根据当前动作，显示对应的停止提示
         StopReason reason = currentAction;
         currentAction = StopReason.NONE;
-        switch (reason) {
-            case SYNTHESIZING:
-                tvStatus.setText("生成停止");
-                break;
-            case PLAYING:
-                tvStatus.setText("朗读停止");
-                break;
-            case PREVIEW:
-                tvStatus.setText("试听停止");
-                break;
-            default:
-                tvStatus.setText("已停止");
+        if (streamPromoted) {
+            tvStatus.setText("流式接收完成 ✓ 已缓存（未校准/纯人声），可保存");
+        } else if (wasStreaming) {
+            tvStatus.setText("已停止");
+        } else {
+            switch (reason) {
+                case SYNTHESIZING:
+                    tvStatus.setText("生成停止");
+                    break;
+                case PLAYING:
+                    tvStatus.setText("朗读停止");
+                    break;
+                case PREVIEW:
+                    tvStatus.setText("试听停止");
+                    break;
+                default:
+                    tvStatus.setText("已停止");
+            }
         }
         updateUiState(false);
     }
@@ -6701,6 +7441,7 @@ public class MainActivity extends Activity {
         hasExactWordMap = false;
         currentPlayIndex = 0;
         prevPlayedMs = 0;
+        streamState.onCleared();
         // 导入 MP3 的文档身份不能再沿用，否则生成时会撞上同名的旧文件
         importedFileName = null;
         importedTextSnapshot = null;
@@ -6750,7 +7491,7 @@ public class MainActivity extends Activity {
             processImportedAudioNow();
             return;
         }
-        if (chunks.isEmpty()) { showToast("没有可保存的结果"); return; }
+        if (!streamState.canExport()) { showToast("没有可保存的结果"); return; }
 
         // 命名规则统一走 buildOutputBaseName()：
         // 导入的文件且文本没改过 → 用原名；否则用时间戳。

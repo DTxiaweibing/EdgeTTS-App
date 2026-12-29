@@ -569,7 +569,7 @@ Expected: 全部 PASS（含新增 `EdgeTtsProtocolTest`、`StreamDurationEstimat
 Run: `$env:GRADLE_USER_HOME='D:\EdgeTTS-App\.gradle-home'; cd D:\EdgeTTS-App; .\gradlew.bat --no-daemon -q assembleRelease`
 Expected: BUILD SUCCESSFUL；复制 `app\build\outputs\apk\release\app-release.apk` 为 `C:\Users\Administrator\AppData\Local\Temp\opencode\EdgeTTS-test-streaming.apk`（若 release 需签名沿用现有 `keystore.properties`）。
 
-- [ ] **Step 3: 真机验收（spec 7.2 十项）**（待用户真机验收）
+- [x] **Step 3: 真机验收（spec 7.2 十项）**（2026-12-30 用户确认真机验收通过）
 
 逐项验证并记录：短文本流式起播、长文本多段无间隙、暂停后台收完/续播/停止删除未收完、断网失败可重试、收完后响度校准+BGM 导出与批量一致且复播走本地规范文件、连点播放无双流、文本改动确认框、老夏线路提示、批量生成回归、封面/音量/后台对齐/高亮。未通过则修复并重跑对应单测与设备验证。
 
@@ -586,5 +586,4 @@ cd /d/EdgeTTS-App && git add -A app/src docs/superpowers/plans && git commit -m 
 
 - Task 1–10、Task 11 Step 1/2/4 已完成：226 个 JVM 单测全过（37 个测试类，0 失败）。
 - `check-limits.ps1`：本次新增文件全部通过（≤500 行 / 函数 ≤50 行）；`MainActivity.java` 沿用既有豁免。存量 Mp3Tag/AudioMetaPanel 等超限项未改动。
-- 测试 APK：`C:\Users\Administrator\AppData\Local\Temp\opencode\EdgeTTS-test-streaming.apk`（版本保持 1.5/6，未推送、未发布）。
-- Task 11 Step 3 真机十项验收待用户执行确认；通过后再进入发布流程。
+- 测试 APK：`C:\Users\Administrator\AppData\Local\Temp\opencode\EdgeTTS-test-streaming.apk`（当时版本 1.5/6；用户真机验收通过后已升版本 1.6 / versionCode 7、打 tag `v1.6` 并发布到 Gitee + GitHub Releases）。

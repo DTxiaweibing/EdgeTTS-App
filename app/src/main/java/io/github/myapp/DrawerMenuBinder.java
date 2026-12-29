@@ -15,6 +15,12 @@ final class DrawerMenuBinder {
                 if (listener != null) listener.onSettings();
             }
         });
+        bind(panel, dialog, R.id.tvDrawerVoiceRoute, new Runnable() {
+            @Override
+            public void run() {
+                if (listener != null) listener.onVoiceRoute();
+            }
+        });
         bind(panel, dialog, R.id.tvDrawerStorage, new Runnable() {
             @Override
             public void run() {

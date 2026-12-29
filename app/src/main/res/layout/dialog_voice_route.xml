@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  语音线路面板：微软直连 / 老夏语音工坊
+  · 线路、音调、风格改动即时保存，没有确认按钮
+-->
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:maxHeight="500dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:paddingHorizontal="16dp"
+        android:paddingTop="10dp"
+        android:paddingBottom="8dp">
+
+        <TextView style="@style/MetaLabel" android:text="语音线路" />
+
+        <RadioGroup
+            android:id="@+id/rgVoiceRoute"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:layout_marginTop="2dp">
+
+            <RadioButton
+                android:id="@+id/rbRouteDirect"
+                android:layout_width="match_parent"
+                android:layout_height="36dp"
+                android:text="微软直连（默认 · 精确逐词时间戳）"
+                android:textSize="13sp"
+                android:textColor="@color/textMain"
+                android:buttonTint="@color/accent" />
+
+            <RadioButton
+                android:id="@+id/rbRouteLaoxia"
+                android:layout_width="match_parent"
+                android:layout_height="36dp"
+                android:text="老夏语音工坊（公开免费 · 1500 字/段）"
+                android:textSize="13sp"
+                android:textColor="@color/textMain"
+                android:buttonTint="@color/accent" />
+        </RadioGroup>
+
+        <TextView
+            android:id="@+id/tvVoiceRouteDesc"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:textSize="12sp"
+            android:textColor="@color/textSub"
+            android:lineSpacingExtra="2dp"
+            android:text="老夏语音工坊是公开免费线路，每 IP 每分钟最多 30 次请求。长文本自动按 1500 字分段；没有逐词时间戳，高亮与滚动按字数/词数比例估算。遇到 429 会按 Retry-After 等待重试；仍失败或网络错误时自动回退微软直连。音调和风格仅老夏线路生效。" />
+
+        <TextView
+            android:id="@+id/tvPitchValue"
+            style="@style/MetaLabel"
+            android:layout_marginTop="6dp"
+            android:text="音调：0Hz" />
+
+        <SeekBar
+            android:id="@+id/seekPitch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:max="100"
+            android:progress="50" />
+
+        <TextView style="@style/MetaLabel" android:text="风格（仅老夏线路）" />
+
+        <Spinner
+            android:id="@+id/spinnerVoiceStyle"
+            android:layout_width="match_parent"
+            android:layout_height="38dp"
+            android:background="@drawable/bg_meta_input"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:textSize="11sp"
+            android:textColor="@color/textSub"
+            android:text="改动立即保存。更换线路、音调或风格后，下次生成不会复用旧的下载文件。" />
+
+    </LinearLayout>
+</ScrollView>

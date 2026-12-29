@@ -20,6 +20,8 @@ final class DrawerMenu {
     interface OnItemSelected {
         void onSettings();
 
+        void onVoiceRoute();
+
         void onStorage();
 
         void onRadioConfig();

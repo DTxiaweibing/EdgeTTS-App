@@ -170,6 +170,8 @@ public class MainActivity extends Activity {
         List<long[]> wordBoundaries = new ArrayList<long[]>();
         /** 与 wordBoundaries 一一对应的词文本 */
         List<String> wordTexts = new ArrayList<String>();
+        /** true = 老夏线路无逐词时间戳，wordBoundaries 需在合并时按音频时长估算 */
+        boolean estimatedTiming = false;
         Chunk(File a, String t, int offset) { audioFile = a; text = t; startOffset = offset; }
     }
 
@@ -849,7 +851,7 @@ public class MainActivity extends Activity {
         spinnerVoice.post(new Runnable() {
             @Override public void run() {
                 spinnerVoice.setSelection(fi, false);
-                tvVoiceInfo.setText("完整名：" + target);
+                updateVoiceInfoText();
             }
         });
         log("INFO", "音色已恢复：" + target + " → 位置 " + idx);
@@ -910,12 +912,17 @@ public class MainActivity extends Activity {
     private volatile String lastDownloadedSignature = null;
 
     /**
-     * 生成唯一配置签名：文本 + 音色 + 语速 + 响度算法版本 全一致才算同一个产物。
+     * 生成唯一配置签名：文本 + 音色 + 语速 + 语音线路（老夏线路含音调/风格）
+     * + 响度算法版本 全一致才算同一个产物。
      * 播放音量只影响试听，不影响导出文件，所以不再进签名。
      */
     private String buildSignature(String text) {
+        String routePart = TtsRouteSettings.isLaoxia(this)
+            ? "laoxia|pitch=" + TtsRouteSettings.getPitchHz(this)
+                + "|style=" + TtsRouteSettings.getStyle(this)
+            : "direct";
         return textHash(text) + "|" + getSelectedShortName()
-            + "|" + ratePercent + "|loudnorm-v1";
+            + "|" + ratePercent + "|" + routePart + "|loudnorm-v1";
     }
 
     /** 记录本次下载的产物路径和配置签名。 */
@@ -3572,8 +3579,9 @@ public class MainActivity extends Activity {
         boolean restored = restoreSession();
         if (!restored) {
             etInput.setText("在下方输入文字，或点「导入 txt」打开本地文件。\n\n"
-                            + "Edge TTS 会自动按标点和字数分段，每段最多 "
-                            + MAX_CHUNK_SIZE + " 字，逐段合成并顺序播放。");
+                            + "Edge TTS 会自动按标点和字数分段：每段最多 "
+                            + MAX_CHUNK_SIZE + " 字，老夏语音工坊线路每段最多 "
+                            + TtsRouteSettings.LAOXIA_CHUNK_SIZE + " 字，逐段合成并顺序播放。");
         }
 
         setupTextWatcher();
@@ -3728,6 +3736,12 @@ public class MainActivity extends Activity {
                         @Override public void log(String level, String message) {
                             MainActivity.this.log(level, message);
                         }
+                        @Override public void onVoiceRouteChanged() {
+                            updateVoiceInfoText();
+                            String desc = TtsRouteSettings.describe(MainActivity.this);
+                            log("INFO", "语音线路已更新：" + desc);
+                            if (tvStatus != null) tvStatus.setText("语音线路：" + desc);
+                        }
                     });
                 }
             });
@@ -3836,14 +3850,13 @@ public class MainActivity extends Activity {
 				@Override public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
 					selectedVoiceIdx = pos;
 					if (pos >= 0 && pos < dynamicShortNames.size()) {
-						tvVoiceInfo.setText("完整名：" + dynamicShortNames.get(pos));
+						updateVoiceInfoText();
 					}
 				}
 				@Override public void onNothingSelected(AdapterView<?> parent) {}
 			});
         if (!dynamicShortNames.isEmpty()) {
-            tvVoiceInfo.setText("完整名：" + dynamicShortNames.get(
-									Math.min(selectedVoiceIdx, dynamicShortNames.size() - 1)));
+            updateVoiceInfoText();
         }
         // 4. 后台刷新
         new Thread(new Runnable() {
@@ -4231,6 +4244,26 @@ public class MainActivity extends Activity {
         int pos = spinnerVoice.getSelectedItemPosition();
         if (pos >= 0 && pos < dynamicShortNames.size()) return dynamicShortNames.get(pos);
         return VOICE_SHORTNAMES[Math.max(0, Math.min(pos, VOICE_SHORTNAMES.length - 1))];
+    }
+
+    /** 刷新音色信息栏：完整音色名 + 当前语音线路。 */
+    private void updateVoiceInfoText() {
+        if (tvVoiceInfo == null) return;
+        String name;
+        if (selectedVoiceIdx >= 0 && selectedVoiceIdx < dynamicShortNames.size()) {
+            name = dynamicShortNames.get(selectedVoiceIdx);
+        } else {
+            try { name = getSelectedShortName(); } catch (Throwable t) { name = ""; }
+        }
+        String route;
+        if (TtsRouteSettings.isLaoxia(this)) {
+            route = "老夏语音工坊 · 音调 "
+                + TtsRouteSettings.formatPitch(TtsRouteSettings.getPitchHz(this))
+                + " · " + TtsRouteSettings.styleLabel(TtsRouteSettings.getStyle(this));
+        } else {
+            route = "微软直连";
+        }
+        tvVoiceInfo.setText("完整名：" + name + " · 线路：" + route);
     }
 
     private void setupRateSeekbar() {
@@ -5038,6 +5071,7 @@ public class MainActivity extends Activity {
 
     private void previewVoice() {
         currentAction = StopReason.PREVIEW;
+        userStopped = false;
         final String shortName = getSelectedShortName();
         String text = etInput.getText().toString().trim();
         if (text.length() < 6) {
@@ -5052,6 +5086,10 @@ public class MainActivity extends Activity {
         }
         if (text.length() > 80) text = text.substring(0, 80);
         final String finalText = text;
+        final boolean useLaoxia = TtsRouteSettings.isLaoxia(this);
+        final int pitchHz = TtsRouteSettings.getPitchHz(this);
+        final String style = TtsRouteSettings.getStyle(this);
+        log("INFO", "试听线路：" + TtsRouteSettings.describe(this));
 
         workerThread = new Thread(new Runnable() {
 				@Override public void run() {
@@ -5063,9 +5101,29 @@ public class MainActivity extends Activity {
 						File out = new File(getExternalCacheDir(), "tts_preview.mp3");
 						out.delete();
 						io.github.whitemagic2014.tts.bean.Voice v = findVoiceByName(shortName);
-						DirectEdgeTTS.synthesize(v, finalText, out, 20000, edgeLog, ratePercent);
+						boolean viaLaoxia = false;
+						if (useLaoxia) {
+							LaoxiaTtsClient.resetCancel();
+							try {
+								LaoxiaTtsClient.synthesize(shortName, finalText, out, ratePercent,
+									pitchHz, style, edgeLog);
+								viaLaoxia = true;
+							} catch (Throwable lx) {
+								if (userStopped || LaoxiaTtsClient.isCancelled()) throw lx;
+								log("WARN", "试听老夏线路失败，自动回退微软直连：" + lx.getMessage());
+								try { out.delete(); } catch (Throwable ignored) {}
+							}
+						}
+						if (!viaLaoxia) {
+							DirectEdgeTTS.synthesize(v, finalText, out, 20000, edgeLog, ratePercent);
+						}
 						for (String s : edgeLog) log("EDGE", s);
-						log("INFO", "试听合成完成, size=" + out.length());
+						log("INFO", "试听合成完成（" + (viaLaoxia ? "老夏语音工坊" : "微软直连")
+							+ "）, size=" + out.length());
+						if (userStopped) {
+							runOnUiThread(new Runnable() { @Override public void run() { updateUiState(false); } });
+							return;
+						}
 
 						// 试听也走同一套响度校准，避免「正式生成很响、试听很小」
 						File playOut = out;
@@ -5107,7 +5165,7 @@ public class MainActivity extends Activity {
 							});
 					} catch (final Throwable t) {
 						for (String s : edgeLog) log("EDGE", s);
-						if (userStopped) {
+						if (userStopped || LaoxiaTtsClient.isCancelled()) {
 							runOnUiThread(new Runnable() { @Override public void run() { updateUiState(false); } });
 							return;
 						}
@@ -5203,6 +5261,11 @@ public class MainActivity extends Activity {
         setInputEditable(false, "生成中");   // 生成期间禁止改文本，否则分段和音频对不上
         final String shortName = getSelectedShortName();
         final int finalRate = ratePercent;
+        final boolean useLaoxia = TtsRouteSettings.isLaoxia(this);
+        final int pitchHz = TtsRouteSettings.getPitchHz(this);
+        final String voiceStyle = TtsRouteSettings.getStyle(this);
+        final int chunkSize = useLaoxia ? TtsRouteSettings.LAOXIA_CHUNK_SIZE : MAX_CHUNK_SIZE;
+        log("INFO", "语音线路：" + TtsRouteSettings.describe(this) + "，分段上限 " + chunkSize + " 字");
 
         workerThread = new Thread(new Runnable() {
 				@Override public void run() {
@@ -5220,6 +5283,7 @@ public class MainActivity extends Activity {
 					currentPlayIndex = 0;
 					prevPlayedMs = 0;
 					userStopped = false;
+					LaoxiaTtsClient.resetCancel();
 					mixedAudioData = null;   // 新合成开始，旧预混音作废
 
 					final List<String> edgeLog = new ArrayList<String>();
@@ -5230,7 +5294,7 @@ public class MainActivity extends Activity {
 						log("INFO", "音色：" + voice.getShortName() + " / " + voice.getLocale());
 
 						// 用带检查的版本：段数超限直接中止，不让它慢慢把内存和存储吃光
-						List<String> pieces = splitTextChecked(text);
+						List<String> pieces = splitTextChecked(text, chunkSize);
 						if (pieces == null) {
 							runOnUiThread(new Runnable() {
 								@Override public void run() { updateUiState(false); }
@@ -5253,6 +5317,8 @@ public class MainActivity extends Activity {
 								}
 							});
 
+						boolean lineDown = false;
+						boolean anyEstimated = false;
 						for (int i = 0; i < total; i++) {
 							if (userStopped) break;
 							final int now = i + 1;
@@ -5263,9 +5329,33 @@ public class MainActivity extends Activity {
 									@Override public void run() { tvStatus.setText("正在转换...  " + now + "/" + total); }
 								});
 
-							// 单段合成：失败不中断整体，最多试 2 轮（每轮内部自带 3 次重试），仍失败则跳过该段
+							// 老夏线路：优先走老夏语音工坊；失败（非用户停止）自动回退微软直连
+							boolean segViaLaoxia = false;
 							boolean segOk = false;
 							String segErr = null;
+							if (useLaoxia && !lineDown && !userStopped) {
+								try {
+									LaoxiaTtsClient.synthesize(shortName, pieces.get(i), out, finalRate,
+										pitchHz, voiceStyle, edgeLog);
+									segViaLaoxia = true;
+									segOk = true;
+								} catch (Throwable lx) {
+									if (userStopped || LaoxiaTtsClient.isCancelled()) break;
+									segErr = lx.getMessage();
+									lineDown = true;   // 本轮任务后续分段直接走直连
+									log("WARN", "段 " + now + "/" + total + " 老夏线路失败：" + segErr
+										+ "，本任务后续自动回退微软直连");
+									try { out.delete(); } catch (Exception ignored) {}
+									runOnUiThread(new Runnable() {
+											@Override public void run() {
+												tvStatus.setText("正在转换...  " + now + "/" + total
+													+ "（老夏线路不可用，已切换微软直连）");
+											}
+										});
+								}
+							}
+
+							// 微软直连：失败不中断整体，最多试 2 轮（每轮内部自带 3 次重试），仍失败则跳过该段
 							for (int round = 1; round <= 2 && !segOk; round++) {
 								if (userStopped) break;
 								try {
@@ -5320,9 +5410,15 @@ public class MainActivity extends Activity {
 							}
 
 							Chunk c = new Chunk(out, pieces.get(i), offsets.get(i));
-							c.wordBoundaries.addAll(DirectEdgeTTS.lastWordBoundaries);  // 拷 WordBoundary
-							c.wordTexts.addAll(DirectEdgeTTS.lastWordTexts);           // 拷词文本
-							if (now == 1) {
+							if (segViaLaoxia) {
+								// 老夏线路没有 WordBoundary，合并时按真实时长估算时间轴
+								c.estimatedTiming = true;
+								anyEstimated = true;
+							} else {
+								c.wordBoundaries.addAll(DirectEdgeTTS.lastWordBoundaries);  // 拷 WordBoundary
+								c.wordTexts.addAll(DirectEdgeTTS.lastWordTexts);           // 拷词文本
+							}
+							if (now == 1 && !segViaLaoxia) {
 								// 首段打样：看看词文本到底抓到了没
 								StringBuilder sb = new StringBuilder();
 								for (int k = 0; k < Math.min(5, c.wordTexts.size()); k++) {
@@ -5332,7 +5428,8 @@ public class MainActivity extends Activity {
 								log("INFO", "词文本样例(" + c.wordTexts.size() + "个): " + sb);
 							}
 							chunks.add(c);
-							log("INFO", "段 " + now + "/" + total + " 完成, size=" + out.length()
+							log("INFO", "段 " + now + "/" + total + " 完成（"
+								+ (segViaLaoxia ? "老夏语音工坊" : "微软直连") + "）, size=" + out.length()
                                 + ", WordBoundaries=" + c.wordBoundaries.size());
 						}
 
@@ -5389,6 +5486,11 @@ public class MainActivity extends Activity {
 										}
 									}
 
+									// 老夏线路：无逐词时间戳，按字/词比重和真实音频时长估算
+									if (c.estimatedTiming) {
+										TtsTiming.estimate(c.text, chunkMs, c.wordTexts, c.wordBoundaries);
+									}
+
 									if (c.wordBoundaries != null && !c.wordBoundaries.isEmpty()) {
 										for (int wi = 0; wi < c.wordBoundaries.size(); wi++) {
 											long[] wb = c.wordBoundaries.get(wi);
@@ -5438,7 +5540,8 @@ public class MainActivity extends Activity {
 								}
 
 								log("INFO", "全局 WordBoundary=" + mergedWordBoundaries.size()
-									+ "（含字符定位" + (aligned ? "精确" : "比例") + "）真实总时长="
+									+ "（含字符定位" + (aligned ? "精确" : "比例")
+									+ (anyEstimated ? "，含老夏线路估算时间轴" : "") + "）真实总时长="
 									+ mergedTotalDurationMs + "ms 全文=" + fullLen + "字");
 							} catch (Throwable mergeErr) {
 								log("WARN", "合并失败: " + mergeErr.getMessage());
@@ -5455,7 +5558,8 @@ public class MainActivity extends Activity {
 							final String failedList = buildFailedList();
 							// 记住这份音频对应的原文，播放前用来校验文本有没有被改
 							audioSourceText = text;
-							hasExactWordMap = !mergedWordBoundaries.isEmpty();
+							// 老夏线路的时间轴是估算的，只要有一段是估算就不再标记为精确映射
+							hasExactWordMap = !mergedWordBoundaries.isEmpty() && !anyEstimated;
 							runOnUiThread(new Runnable() {
 									@Override public void run() {
 										currentAction = StopReason.NONE;
@@ -5535,7 +5639,8 @@ public class MainActivity extends Activity {
         return v;
     }
 
-    private List<String> splitText(String text) {
+    private List<String> splitText(String text, int chunkSize) {
+        int limit = chunkSize > 0 ? chunkSize : MAX_CHUNK_SIZE;
         List<String> bySentence = new ArrayList<String>();
         Matcher m = Pattern.compile("([^。！？!?\\.;；]+[。！？!?\\.;；]?)").matcher(text);
         while (m.find()) bySentence.add(m.group(1));
@@ -5543,7 +5648,7 @@ public class MainActivity extends Activity {
         List<String> pieces = new ArrayList<String>();
         StringBuilder buf = new StringBuilder();
         for (String s : bySentence) {
-            if (buf.length() + s.length() <= MAX_CHUNK_SIZE) {
+            if (buf.length() + s.length() <= limit) {
                 buf.append(s);
             } else {
                 if (buf.length() > 0) pieces.add(buf.toString());
@@ -5554,11 +5659,11 @@ public class MainActivity extends Activity {
 
         List<String> finalPieces = new ArrayList<String>();
         for (String p : pieces) {
-            if (p.length() <= MAX_CHUNK_SIZE) {
+            if (p.length() <= limit) {
                 finalPieces.add(p);
             } else {
-                for (int i = 0; i < p.length(); i += MAX_CHUNK_SIZE) {
-                    finalPieces.add(p.substring(i, Math.min(p.length(), i + MAX_CHUNK_SIZE)));
+                for (int i = 0; i < p.length(); i += limit) {
+                    finalPieces.add(p.substring(i, Math.min(p.length(), i + limit)));
                 }
             }
         }
@@ -5575,8 +5680,8 @@ public class MainActivity extends Activity {
      *
      * 所以在真正开始前先估算，超量就明确告知用户，而不是让 App 慢慢卡死。
      */
-    private List<String> splitTextChecked(String text) {
-        final List<String> pieces = splitText(text);
+    private List<String> splitTextChecked(String text, int chunkSize) {
+        final List<String> pieces = splitText(text, chunkSize);
         if (pieces.size() > MAX_SEGMENTS) {
             final String msg = "文本过长：会分成 " + pieces.size() + " 段，超过上限 "
                 + MAX_SEGMENTS + " 段。\n请拆分后分段合成。";
@@ -5960,6 +6065,7 @@ public class MainActivity extends Activity {
         stopCursorFollow();
         hideProgress();
         DirectEdgeTTS.cancelSynthesize();  // 立刻关 WebSocket
+        LaoxiaTtsClient.cancel();          // 立刻断开老夏线路请求/等待
         // 先清 listener 再 stop + release，避免 stop() 触发 onCompletion 串进来
         try {
             if (mediaPlayer != null) {

@@ -14,6 +14,8 @@ public final class SettingsMenu {
         void setStatus(String text);
 
         void log(String level, String message);
+
+        void onVoiceRouteChanged();
     }
 
     public static void show(final Activity activity, final Sink sink) {
@@ -24,6 +26,16 @@ public final class SettingsMenu {
             @Override
             public void onSettings() {
                 openSettings(activity, sink);
+            }
+
+            @Override
+            public void onVoiceRoute() {
+                VoiceRoutePanel.show(activity, new VoiceRoutePanel.OnChanged() {
+                    @Override
+                    public void onChanged() {
+                        if (sink != null) sink.onVoiceRouteChanged();
+                    }
+                });
             }
 
             @Override

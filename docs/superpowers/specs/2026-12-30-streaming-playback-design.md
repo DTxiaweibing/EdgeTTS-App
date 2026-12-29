@@ -42,7 +42,12 @@
 4. **长文本**：复用现有 500 字分段（`MAX_CHUNK_SIZE`）；首段起播，后续分段在后台顺序预取追加到同一临时 MP3/桥接流，
    WordBoundary 偏移按段累计。Edge 拉流远快于播放，下一段在上一段播完前就绪，段间无间隙。
 5. **文本改动后点播放**：沿用现有「文本已改动」确认框（`showTextChangedBeforePlayDialog`）。
-6. **导出限制**：流式缓存导出的是 Edge 原始音频（纯人声），不做整篇响度校准、不混背景音乐；需要这两项仍走「生成音频」。
+6. **后处理与批量一致**：响度校准与背景音乐混音都是整段 MP3 落盘后的后处理，不参与流式接收本身。
+   流式全部段收完（`RECEIVING_DONE`）后，对完整缓存文件在后台执行与批量生成相同的后处理链：
+   `LoudnessNormalizer.normalize(raw) → mergedAudioFile=校准文件 + WordBoundary +REENCODE_DELAY_MS 补偿 →
+   mixNowIntoMemory() 预混背景乐到 mixedAudioData`。导出结果与「生成音频」完全一致（响度校准、背景乐、
+   标签与映射）；校准/混音失败或未选背景乐时按现有逻辑回退（不阻断导出）。后处理不影响已经开始的流式播放
+   （播放器仍从桥接读原始流，复播/导出改用处理后的规范文件）。
 7. **显式状态标记**：是否生成完成/是否有音频用显式状态枚举判断，**不靠「文件是否存在」判断**（文件可能只写了一半）。
 8. **停止**：红色「停止」必须同时停止播放器并断开 WebSocket 连接、关闭本地桥。
 9. **防抖**：重复点「播放」要防抖，发起新流式前先取消/断开上一条连接与流。
@@ -55,9 +60,8 @@
 NONE
   ├─(生成音频)──► GENERATING ──(完成)──► GENERATED
   │                   └─(失败/停止且无可播段)──► NONE
-  ├─(无音频点播放 · 微软直连)──► STREAMING ──(全部段收完)──► STREAM_CACHED
-  │                                  ├─(失败)──► NONE
-  │                                  └─(中途停止)──► NONE
+  ├─(无音频点播放 · 微软直连)──► STREAMING ──(收完+后处理完成/或停止时已收完回退)──► STREAM_CACHED
+  │                                  ├─(失败/未收完停止)──► NONE
   ├─(导入音频库 MP3 / 加载映射)──► GENERATED
   ├─(文本清空 / 换文档 / 新合成清理)──► NONE
   └─(流式缓存完成后复播)──► STREAM_CACHED（播放中不改状态）
@@ -69,7 +73,7 @@ NONE
 | `GENERATING` | 批量合成进行中（原「生成音频」流程） |
 | `GENERATED` | 批量生成/导入的音频可用（merged 文件或 chunks） |
 | `STREAMING` | 流式会话活跃：WS 接收中 / 准备中 / 播放中 / 暂停（后台继续收） |
-| `STREAM_CACHED` | 流式全部段接收完成，临时 mp3 完整可用，可导出、可复播 |
+| `STREAM_CACHED` | 流式全部段接收完成并完成与批量一致的后处理（响度校准/背景乐预混，失败则回退）后，规范 mp3 可用，可导出、可复播 |
 
 所有入口以状态判断，不以 `File.exists()` / `chunks.isEmpty()` 作为“是否有音频/是否完成”的门禁：
 
@@ -81,9 +85,14 @@ NONE
 
 ### 3.2 流式会话状态 `StreamState`
 
-`IDLE → CONNECTING → RECEIVING → RECEIVING_DONE → COMPLETED`，另有 `CANCELLED`、`FAILED`。
+`IDLE → CONNECTING → RECEIVING → RECEIVING_DONE → POST_PROCESSING → COMPLETED`，另有 `CANCELLED`、`FAILED`。
 
-- 仅 `RECEIVING_DONE` 及以上允许 `promoteToCached()` 与导出。
+- `RECEIVING_DONE`：全部分段已收完，原始 MP3 缓存完整（桥接收到 EOF，可开始后处理）。
+- `POST_PROCESSING`：后台对完整缓存执行响度校准 → 背景音乐预混（与批量生成同一套流程）。
+- `COMPLETED`：后处理结束（含校准/混音失败回退原始文件），调用 `promoteToCached()` 后进入 `STREAM_CACHED` 才允许导出。
+- `CANCELLED` / `FAILED`：未收完则删除未完成临时文件；已收完（`RECEIVING_DONE`/`POST_PROCESSING` 被停止）时保留完整的
+  原始缓存并回退为 `STREAM_CACHED`（纯人声/未校准），清理半成品校准/混音文件。
+- 仅 `COMPLETED`（或停止后回退完成的完整缓存）允许 `promoteToCached()` 与导出。
 - `CANCELLED` / `FAILED` 必须删除未完成临时文件、关闭桥与 WS。
 - 会话状态由纯 Java 状态机类管理并单测。
 
@@ -168,9 +177,10 @@ Edge 音频为 24kHz / 48kbps CBR → **6000 字节/秒**（`129,600 字节 = 21
 职责：
 
 - 输入：`voice`（短名/locale）、`ratePercent`、全文 `text`、分段列表 `pieces`、`offsets`、缓存目录、回调到 UI 线程。
-- 持有：`StreamState`、`EdgeStreamClient`（当前段）、`StreamingBuffer`、`LocalAudioBridge`、临时文件
-  `getCacheDir()/tts_stream/stream_<timestamp>.mp3`、写线程、worker 线程、`AtomicBoolean cancelled`、
-  `StreamDurationEstimator`、`List<long[]> wordBoundaries`、`Map/字段` 记录各段完成情况。
+- 持有：`StreamState`、`EdgeStreamClient`（当前段）、`StreamingBuffer`、`LocalAudioBridge`、原始流临时文件
+  `getCacheDir()/tts_stream/stream_<timestamp>.mp3`（桥接数据源）、后处理产物
+  `edge_stream_<ts>_norm.mp3` / 混音字节 `mixedAudioData`、写线程、worker 线程、`AtomicBoolean cancelled`、
+  `StreamDurationEstimator`、`List<long[]> wordBoundaries`、各段完成情况。
 - 启动：
   1. 清理无主 `stream_*.mp3`，创建临时文件与 `FileOutputStream`（缓冲写）。
   2. 启动 `LocalAudioBridge`（绑定端口后立刻回调 `onBridgeReady(url)` 给 UI 起 MediaPlayer）。
@@ -178,21 +188,29 @@ Edge 音频为 24kHz / 48kbps CBR → **6000 字节/秒**（`129,600 字节 = 21
      `onAudio`：入队写线程（顺序写文件 + flush + 更新缓冲已发布长度 + 更新 `StreamDurationEstimator` 字节数）；
      `onWordBoundary`：`StreamWordMapper` 增量追加到共享列表；
      `onSegmentDone`：结束该段计数、`completedSegmentsMs` 累加、立刻进入下一段；
-     全部段完成 → 关闭写线程/刷新文件 → `StreamState.RECEIVING_DONE` → 通知桥 EOF → 回调 UI `onAllSegmentsDone()`。
+     全部段完成 → 关闭写线程/刷新文件 → `StreamState.RECEIVING_DONE` → 通知桥 EOF（MediaPlayer 正常收到 EOF，
+     不影响播放）→ 回调 UI `onAllSegmentsDone()` → 进入后处理。
+- 后处理（`POST_PROCESSING`，在会话 worker 线程继续执行，与批量生成 worker 同顺序）：
+  1. `LoudnessNormalizer.normalize(rawTemp, normOut)`；成功则规范文件 = `normOut`，内容与 batch 一致，
+     且对已累计的 `mergedWordBoundaries` 每个 `[start,end]` 加 `+LoudnessNormalizer.REENCODE_DELAY_MS`（22ms）；
+     失败/异常则规范文件 = `rawTemp`，不加延迟补偿（记录日志，不阻断）。
+  2. 更新标准模型字段：`mergedAudioFile = 规范文件`、`mergedTotalDurationMs = probeAudioDurationMs(规范文件)`
+     （失败兜底用 `completedSegmentsMs`）、占位 `Chunk(audioFile=规范文件, text=全文, startOffset=0)` 加入 `chunks`、
+     `audioSourceText = 全文`、`hasExactWordMap = true`、`mergedWordBoundaries` 替换为流式累计结果。
+  3. 调用与批量相同的 `mixNowIntoMemory()`（读取 `mergedAudioFile` → `doMixInMemory`；未选 BGM/失败则保持
+     `mixedAudioData = null`，导出回退纯人声）。后处理期间 `uiBusy` 保持 true，保存按钮不可点；
+     状态栏若仍在播放显示「流式播放中…（正在优化音频）」，暂停中则不改暂停提示。
+  4. 完成后 `StreamState.COMPLETED` → 回调 UI `promoteToCached()`：`AudioState = STREAM_CACHED`、刷新按钮/状态栏
+     （若播放已自然结束则显示「流式接收完成 ✓ 已缓存，可保存」；仍在播放则保持播放状态，播完后保存按钮可用）。
 - 取消 `cancel()`（可任意线程调用）：
-  - 置 `cancelled` → 当前 `EdgeStreamClient.cancel()` → 暂停/结束 worker → 关写线程 → `bridge.stop()` →
-    若状态未到 `RECEIVING_DONE` 则删除临时文件 → 状态 `CANCELLED`。
-- 失败 `fail(reason)`：同上清理并删除未完成临时文件 → 状态 `FAILED` → 回调 UI。
-- `promoteToCached()`（仅 `RECEIVING_DONE`）：返回结果对象（临时文件、`wordBoundaries`、总时长估算、全文、分段信息），
-  由 `MainActivity` 登记为标准音频模型：
-  - `mergedAudioFile = tempFile`
-  - 占位 `Chunk`（`audioFile = tempFile`, `text = 全文`, `startOffset = 0`）加入 `chunks`
-  - `audioSourceText = 全文`
-  - `mergedWordBoundaries` 替换为流式累计结果
-  - `mergedTotalDurationMs = 最终总时长`
-  - `hasExactWordMap = true`
-  - `mixedAudioData = null`
-  - `AudioState = STREAM_CACHED`，刷新保存按钮/状态栏。
+  - 置 `cancelled` → 当前 `EdgeStreamClient.cancel()` → 中断/等待 worker（后处理步骤间检查 `cancelled` 并提前退出）→
+    关写线程 → `bridge.stop()`；
+  - 若尚未 `RECEIVING_DONE`：删除原始临时文件及半成品 → 状态 `CANCELLED` → UI 回 `NONE`；
+  - 若已 `RECEIVING_DONE`/`POST_PROCESSING`：保留完整原始缓存文件，清理半成品 norm/mix 文件，
+    以原始缓存调用 `promoteToCached(fallbackRaw=true)`（不加 22ms 延迟补偿、`mixedAudioData=null`）→ `STREAM_CACHED`。
+- 失败 `fail(reason)`：同上清理并删除未完成临时文件 → 状态 `FAILED` → 回调 UI 回 `NONE`。
+- `promoteToCached(...)`：返回/回调结果对象（规范文件、`wordBoundaries`、总时长、全文、`mixedAudioData` 状态），
+  登记标准模型（见上）并置 `AudioState = STREAM_CACHED`，刷新保存按钮/状态栏。
 - 状态线程安全：`StreamState` 迁移在同步块内；UI 回调全部 `uiHandler.post`。
 
 ### 4.7 `MainActivity.java` 最小接线
@@ -233,7 +251,8 @@ Edge 音频为 24kHz / 48kbps CBR → **6000 字节/秒**（`129,600 字节 = 21
      重置 `coverClockReady`/`coverClockStartMs`/封面 0°；`mp.start()`；`startProgress(effectiveTotalMs, 0)`；
      `startCursorFollow()`；状态文字（流式：「流式播放中」/普通：「朗读中」）。
    - `onCompletion`：统一自然播完收尾（IDLE、封面 0°、隐藏进度、`updateUiState(false)`）；
-     流式：确保 `promoteToCached()` 已执行（正常在 `RECEIVING_DONE` 已执行）；状态栏「全部朗读完成 ✓」。
+     流式：后处理完成时已 `promoteToCached()`（`COMPLETED` 后）；若播完时后处理仍在进行，
+     状态栏先显示「全部朗读完成 ✓」，后处理结束后自动置 `STREAM_CACHED`、刷新按钮并显示可保存提示。
    - `onError`：流式会话 `fail()` → 清理 + 状态回 `NONE` + 提示；普通保持原逻辑。
 5. **`cursorUpdateRunnable`**：
    - 不再 `dur <= 0` 直接 return；计算 `effectiveDur = isStreamingPlayback() ? streamingSession.estimatedTotalMs()
@@ -247,8 +266,9 @@ Edge 音频为 24kHz / 48kbps CBR → **6000 字节/秒**（`129,600 字节 = 21
 7. **`stopAll()`**：
    - 先 `userStopped = true`、`setPlayerState(IDLE)`、`stopCursorFollow()`、`hideProgress()`；
    - `DirectEdgeTTS.cancelSynthesize()`、`LaoxiaTtsClient.cancel()` 保持；
-   - 若 `streamingSession != null`：`streamingSession.cancel()`（断 WS + 关桥 + 删未完成缓存）；
-     若会话已完成并已 `promoteToCached()`：仅停止播放，保留缓存文件与 `STREAM_CACHED` 状态；
+   - 若 `streamingSession != null`：`streamingSession.cancel()`（断 WS + 关桥 + 清理半成品；未收完则删残片回 `NONE`；
+     已收完/后处理中则取消后处理、保留完整原始缓存并回退 `promoteToCached(fallbackRaw=true)` → `STREAM_CACHED`）；
+     若会话已完成并已 `promoteToCached()`：仅停止播放，保留处理后的规范文件（含响度校准/混音）与 `STREAM_CACHED` 状态；
    - 释放 MediaPlayer（先清 listener 再 stop/release，保持现有顺序）；
    - 状态文字按 `currentAction`；`updateUiState(false)`。
 8. **状态迁移点**：
@@ -256,13 +276,16 @@ Edge 音频为 24kHz / 48kbps CBR → **6000 字节/秒**（`129,600 字节 = 21
      失败/停止：若 `chunks` 非空沿用现有“部分段可播”→ `GENERATED`，否则 `NONE`。
    - `clearImportedAudioState` / 换文档 / 清空文本 / 新合成清旧 chunk：`setAudioState(NONE)`（若当前正是这些入口）。
    - 导入音频库 MP3 / 加载映射完成：`setAudioState(GENERATED)`。
-   - 流式 `onBridgeReady` 前：`setAudioState(STREAMING)`；全部段完成：先 `promoteToCached()` → `STREAM_CACHED`；
-     失败/中途停止：`NONE`。
+   - 流式 `onBridgeReady` 前：`setAudioState(STREAMING)`；全部段收完进入后处理（仍 `STREAMING`）；
+     后处理完成 `COMPLETED` → `promoteToCached()` → `STREAM_CACHED`；后处理中被停止 → 保留完整原始缓存
+     `promoteToCached(fallbackRaw=true)` → `STREAM_CACHED`；未收完失败/中途停止：`NONE`。
 9. **`doSave()`**：
-   - 入口判断改为 `audioState == NONE` 时提示「没有可保存的结果」；`GENERATING/STREAMING` 时保存按钮本就禁用；
-   - `STREAM_CACHED`/`GENERATED` 后现有 merged 读取 + `buildWordMapText` + Mp3Tag 嵌入 + 云端 md5 逻辑直接适用；
-   - 流式纯人声：不触发 `mixedAudioData`，若选了背景乐沿用“未混入背景音乐”提示但文案对 `STREAM_CACHED` 说明
-     「流式缓存为纯人声，需要背景乐/响度校准请点『生成音频』」。
+   - 入口判断改为 `audioState == NONE` 时提示「没有可保存的结果」；`GENERATING`/`STREAMING`（含后处理中）保存按钮禁用；
+   - `STREAM_CACHED`/`GENERATED` 走完全相同的现有导出路径：优先 `mixedAudioData`（已预混背景乐，若有）→
+     否则读取 `mergedAudioFile`（响度校准后的规范文件）→ `buildWordMapText` + Mp3Tag 嵌入 + 云端 md5；
+     流式缓存与批量生成的导出产物一致（响度校准、背景乐、标签、映射）；
+   - 仅当后处理被停止或回退原始缓存（`fallbackRaw`）时 `mixedAudioData == null` 且未校准，沿用现有
+     “未混入背景音乐”提示路径即可，不再有流式专属纯人声文案。
 10. **`isStreamingPlayback()` / `isMergedLikePlayback()`**：统一判断辅助，避免各处散落条件。
 11. **生命周期**：`onDestroy` / 启动时清理 `tts_stream/` 无主残片；重启后状态为 `NONE`。
 
@@ -275,25 +298,29 @@ Edge 音频为 24kHz / 48kbps CBR → **6000 字节/秒**（`129,600 字节 = 21
 3. worker 连第一段 Edge WS → 音频帧剥离头部 → 写线程顺序写 `stream_*.mp3`（flush 后发布长度）→ 桥接线程读到即写 socket。
 4. MediaPlayer 缓冲足够/EOF 后 `onPrepared` → `start()` → 首帧出声（0.3～0.5s 后）→ `cursorUpdateRunnable` 用估算时长 + `mergedWordBoundaries` 高亮/滚动/封面。
 5. 第一段结束立刻连第二段 WS，音频帧继续追加到同一文件/同一桥接流；`StreamWordMapper` 累加时间偏移；段间字节连续无间隙。
-6. 全部段收完 → `RECEIVING_DONE` → `promoteToCached()`（标准模型 + `STREAM_CACHED`）→ 桥 EOF → MediaPlayer `onCompletion` → IDLE、可保存。
+6. 全部段收完 → `RECEIVING_DONE` → 桥 EOF → 后台后处理（`LoudnessNormalizer` 响度校准 → `mergedAudioFile=校准文件` + WordBoundary `+22ms` 延迟补偿 → `mixNowIntoMemory()` 预混背景乐到 `mixedAudioData`）→ `COMPLETED` → `promoteToCached()`（标准模型 + `STREAM_CACHED`）→ 保存按钮可用；MediaPlayer 播到流末尾触发 `onCompletion` → IDLE。后处理在后台进行，不打断已经开始的播放，也不影响段间连续性。
 
 ### 5.2 暂停 / 续播
 
-- 暂停：`player.pause()`；会话继续接收并落盘直到全部段完成（`promoteToCached()` 可在暂停中发生，状态 `STREAM_CACHED`，
+- 暂停：`player.pause()`；会话继续接收并落盘直到全部段完成（收完后的后处理与 `promoteToCached()` 可在暂停中后台完成，状态 `STREAM_CACHED`，
   但 `playerState` 保持 `PAUSED`，播放器仍指向同一桥接 URL）；续播：`player.start()`（若桥已 EOF 仍可续播——探针 D 场景验证了同连接续播；
   若 MediaPlayer 意外无法继续，则回退为用缓存文件重建播放器并定位到暂停位置）。
 - 播放中文本不可被误改？保持现有输入框编辑行为与确认框。
 
 ### 5.3 停止
 
-- `stopAll()`：`streamingSession.cancel()`（置取消位 → 关 WS → 中断 worker → 关写线程 → `bridge.stop()` →
-  未完成则删临时文件）→ 释放 MediaPlayer → `setAudioState(NONE)`（若未完成）→ UI 复位。
-- 若已 `STREAM_CACHED` 后点停止：只停播放器，缓存保留，可再点播放直接播本地缓存文件（`playMerged(tempFile)`）。
+- `stopAll()`：`streamingSession.cancel()`（置取消位 → 关 WS → 中断 worker → 关写线程 → `bridge.stop()` → 清理半成品）→
+  释放 MediaPlayer → UI 复位。
+  - 尚未收完全部段：删除未完成原始缓存 → `AudioState.NONE`，无可保存/复播内容。
+  - 已收完（`RECEIVING_DONE`/`POST_PROCESSING` 中）：保留完整原始缓存，取消后处理并清理半成品，
+    回退登记为 `STREAM_CACHED`（纯人声/未校准），可复播/导出。
+- 若已 `STREAM_CACHED` 后点停止：只停播放器，保留处理后的规范文件与 `mixedAudioData`（含响度校准/背景乐，若有），
+  可再点播放直接播本地缓存文件（`playMerged(mergedAudioFile)`）。
 
 ### 5.4 流式缓存复播 / 导出
 
-- `STREAM_CACHED` 时 `replay()`：走现有确认框校验文本 → `startPlaybackNow()` → `mergedAudioFile` 存在 → `playMerged(tempFile)`（本地文件，有真实时长）。
-- `doSave()`：读取 `mergedAudioFile` 字节 → 写 Download/EdgeTTS/ → 嵌入映射表/歌词/封面标签 → 云端同步（现有逻辑）。
+- `STREAM_CACHED` 时 `replay()`：走现有确认框校验文本 → `startPlaybackNow()` → `mergedAudioFile`（后处理后的规范文件，正常为响度校准文件）存在 → `playMerged(mergedAudioFile)`（本地文件，有真实时长；此时不是桥接原始流）。
+- `doSave()`：与批量生成完全同路——优先 `mixedAudioData`（已预混背景乐，若有）否则读取 `mergedAudioFile` 字节 → 写 Download/EdgeTTS/ → 嵌入映射表/歌词/封面标签 → 云端同步（现有逻辑）。
 
 ### 5.5 失败
 
@@ -325,6 +352,8 @@ Edge 音频为 24kHz / 48kbps CBR → **6000 字节/秒**（`129,600 字节 = 21
 - `StreamingBufferTest`：写入发布顺序、`awaitAvailable`、`finish`、越界/空写入、部分读取。
 - `StreamingStateTest`：`AudioState` 与 `StreamState` 迁移合法/非法路径；仅完成态可导出；取消/失败清理判定；
   防抖/单会话约束（重复启动拒绝）。
+- 后处理纯逻辑辅助测试：响度校准成功后对 `mergedWordBoundaries` 统一加 `+REENCODE_DELAY_MS`；校准失败或停止回退
+  （`fallbackRaw`）不加补偿；`RECEIVING_DONE → POST_PROCESSING → COMPLETED` 与停止回退路径。
 - `DirectEdgeTTS` 回归：抽取协议工具后原有行为单测/真机回归不变。
 
 ### 7.2 真机验收清单
@@ -333,7 +362,7 @@ Edge 音频为 24kHz / 48kbps CBR → **6000 字节/秒**（`129,600 字节 = 21
 2. 长文本（>500 字，多段）：首段起播后后台追加，段与段之间听感无间隙；高亮跨段不跑偏。
 3. 播放中点「暂停」：后台继续收完缓存，续播位置准确；再点「停止」：WS 断开、无残留连接/临时文件（未完成时）。
 4. 粘贴 / 断网：显示失败提示，可重试；不残留半截缓存，按钮恢复。
-5. 流式收完后：保存按钮可用，导出 mp3 可播放、含原文映射/标签；再次点播放走本地缓存不重连。
+5. 流式收完后：后台响度校准与背景音乐预混按现有配置生效；保存按钮可用，导出 mp3 与批量生成产物一致（响度、背景乐、标签、映射），再次点播放走本地规范文件不重连；若后处理中途点停止，回退保留纯人声缓存仍可导出。
 6. 连点「播放」多次：不出现双流/双声；先断旧流再起新流。
 7. 文本改动后点播放：弹「文本已改动」确认框，两个分支行为正确。
 8. 老夏线路/工坊专属音色无音频点播放：提示先生成音频，不建 WS。
@@ -344,5 +373,4 @@ Edge 音频为 24kHz / 48kbps CBR → **6000 字节/秒**（`129,600 字节 = 21
 
 - 老夏线路流式代理 / Worker WebSocket 改造（老夏仍为整段返回，只走生成音频）。
 - 流式播放中拖动进度条/跳转（现有也不支持拖动合并播放的 seek；不新增）。
-- 流式音频的整篇响度校准与背景音乐混音（导出纯人声；需要时走「生成音频」）。
 - 流式缓存跨进程/重启持久化（仅本次会话有效，重启清理）。

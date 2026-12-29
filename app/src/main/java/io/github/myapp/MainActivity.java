@@ -233,23 +233,29 @@ public class MainActivity extends Activity {
     private volatile boolean coverClockReady = false;
     /** 本段音频 start 的墙钟时间，用于「音频时钟迟迟不走」时兜底开转。 */
     private long coverClockStartMs = 0;
+    /** 高亮跟随轮询间隔：MediaPlayer 位置一跳约 100ms，配合平滑时钟缩短到 40ms 更跟手。 */
+    private static final long CURSOR_TICK_MS = 40L;
+    /** 播放位置平滑时钟：在 MediaPlayer 粗粒度位置样本之间用单调时钟插值。 */
+    private final PlaybackClock playbackClock = new PlaybackClock();
     private final Runnable cursorUpdateRunnable = new Runnable() {
         @Override public void run() {
             if (mediaPlayer == null) return;
-            int dur, pos;
+            int dur, rawPos;
             try {
                 if (!mediaPlayer.isPlaying()) return;
                 dur = mediaPlayer.getDuration();
-                if (dur <= 0) { uiHandler.postDelayed(this, 120); return; }
-                pos = mediaPlayer.getCurrentPosition();
+                if (dur <= 0) { uiHandler.postDelayed(this, CURSOR_TICK_MS); return; }
+                rawPos = mediaPlayer.getCurrentPosition();
             } catch (Throwable t) {
                 return;  // MediaPlayer 已 release，安全退出
             }
+            int pos = (int) playbackClock.estimate(rawPos,
+                android.os.SystemClock.uptimeMillis());
 
             // 试听模式：只更新进度条，不访问 chunks
             if (previewMode) {
                 updateProgressForCurrent();
-                uiHandler.postDelayed(this, 120);
+                uiHandler.postDelayed(this, CURSOR_TICK_MS);
                 return;
             }
 
@@ -293,7 +299,7 @@ public class MainActivity extends Activity {
                 // 原文丢失时文本框里是提示语，不能滚动/高亮（否则提示会被滚走）
                 if (showingLostPlaceholder) {
                     updateProgressForCurrent();
-                    uiHandler.postDelayed(this, 120);
+                    uiHandler.postDelayed(this, CURSOR_TICK_MS);
                     return;
                 }
                 try {
@@ -316,14 +322,14 @@ public class MainActivity extends Activity {
                     }
                 } catch (Throwable ignored) {}
                 updateProgressForCurrent();
-                uiHandler.postDelayed(this, 120);
+                uiHandler.postDelayed(this, CURSOR_TICK_MS);
                 return;
             }
 
             // fallback：逐段播放模式（老逻辑）
             if (chunks.isEmpty() || currentPlayIndex < 0 || currentPlayIndex >= chunks.size()) {
                 updateProgressForCurrent();
-                uiHandler.postDelayed(this, 120);
+                uiHandler.postDelayed(this, CURSOR_TICK_MS);
                 return;
             }
 
@@ -331,7 +337,7 @@ public class MainActivity extends Activity {
             if (showingLostPlaceholder) {
                 // 原文丢失：不动光标，只更新进度
                 updateProgressForCurrent();
-                uiHandler.postDelayed(this, 120);
+                uiHandler.postDelayed(this, CURSOR_TICK_MS);
                 return;
             }
             int absPos;
@@ -361,7 +367,7 @@ public class MainActivity extends Activity {
                 etInput.setSelection(Math.min(absPos, etInput.getText().length()));
             } catch (Throwable ignored) {}
             updateProgressForCurrent();
-            uiHandler.postDelayed(this, 120);
+            uiHandler.postDelayed(this, CURSOR_TICK_MS);
         }
     };
 
@@ -437,6 +443,7 @@ public class MainActivity extends Activity {
     private void startCursorFollow() {
         setInputEditable(false);   // 播放期间禁止编辑文本框
         uiHandler.removeCallbacks(cursorUpdateRunnable);
+        playbackClock.reset();     // 每次开播/续播/换段重新对齐平滑时钟
         coverTickLog = 0;          // 每次开播重新计数，用于记录开局前 12 个 tick
         uiHandler.post(cursorUpdateRunnable);
     }
@@ -917,7 +924,9 @@ public class MainActivity extends Activity {
      * 播放音量只影响试听，不影响导出文件，所以不再进签名。
      */
     private String buildSignature(String text) {
-        String routePart = TtsRouteSettings.isLaoxia(this)
+        boolean laoxia = WorkshopVoices.shouldUseLaoxia(
+            TtsRouteSettings.isLaoxia(this), getSelectedShortName());
+        String routePart = laoxia
             ? "laoxia|pitch=" + TtsRouteSettings.getPitchHz(this)
                 + "|style=" + TtsRouteSettings.getStyle(this)
             : "direct";
@@ -3832,6 +3841,8 @@ public class MainActivity extends Activity {
             dynamicShortNames.add(VOICE_SHORTNAMES[i]);
             dynamicLabels.add(VOICE_LABELS[i]);
         }
+        WorkshopVoices.insertAfterAnchor(dynamicShortNames, dynamicLabels,
+            "zh-CN-YunyangNeural");
         // 2. 读缓存
         SharedPreferences sp = getSharedPreferences(PREFS_VOICES, MODE_PRIVATE);
         long cachedTime = sp.getLong(KEY_VOICES_TIME, 0);
@@ -3856,6 +3867,7 @@ public class MainActivity extends Activity {
 				@Override public void onNothingSelected(AdapterView<?> parent) {}
 			});
         if (!dynamicShortNames.isEmpty()) {
+            applyPendingVoiceRestore();
             updateVoiceInfoText();
         }
         // 4. 后台刷新
@@ -4172,6 +4184,8 @@ public class MainActivity extends Activity {
             names.add(0, VOICE_SHORTNAMES[i]);
             labels.add(0, VOICE_LABELS[i]);
         }
+        // 3. 工坊专属音色固定插在云扬之后
+        WorkshopVoices.insertAfterAnchor(names, labels, "zh-CN-YunyangNeural");
     }
     private String extractPersonality(com.alibaba.fastjson.JSONObject v) {
         try {
@@ -4256,8 +4270,9 @@ public class MainActivity extends Activity {
             try { name = getSelectedShortName(); } catch (Throwable t) { name = ""; }
         }
         String route;
-        if (TtsRouteSettings.isLaoxia(this)) {
-            route = "老夏语音工坊 · 音调 "
+        boolean workshop = WorkshopVoices.isWorkshopVoice(name);
+        if (WorkshopVoices.shouldUseLaoxia(TtsRouteSettings.isLaoxia(this), name)) {
+            route = (workshop ? "老夏语音工坊（工坊专属音色）" : "老夏语音工坊") + " · 音调 "
                 + TtsRouteSettings.formatPitch(TtsRouteSettings.getPitchHz(this))
                 + " · " + TtsRouteSettings.styleLabel(TtsRouteSettings.getStyle(this));
         } else {
@@ -5086,10 +5101,13 @@ public class MainActivity extends Activity {
         }
         if (text.length() > 80) text = text.substring(0, 80);
         final String finalText = text;
-        final boolean useLaoxia = TtsRouteSettings.isLaoxia(this);
+        final boolean workshopVoice = WorkshopVoices.isWorkshopVoice(shortName);
+        final boolean useLaoxia = WorkshopVoices.shouldUseLaoxia(
+            TtsRouteSettings.isLaoxia(this), shortName);
         final int pitchHz = TtsRouteSettings.getPitchHz(this);
         final String style = TtsRouteSettings.getStyle(this);
-        log("INFO", "试听线路：" + TtsRouteSettings.describe(this));
+        log("INFO", "试听线路：" + (workshopVoice ? "工坊专属音色 → 老夏语音工坊"
+            : TtsRouteSettings.describe(this)));
 
         workerThread = new Thread(new Runnable() {
 				@Override public void run() {
@@ -5110,6 +5128,8 @@ public class MainActivity extends Activity {
 								viaLaoxia = true;
 							} catch (Throwable lx) {
 								if (userStopped || LaoxiaTtsClient.isCancelled()) throw lx;
+								// 工坊专属音色微软直连没有，无法回退
+								if (workshopVoice) throw lx;
 								log("WARN", "试听老夏线路失败，自动回退微软直连：" + lx.getMessage());
 								try { out.delete(); } catch (Throwable ignored) {}
 							}
@@ -5260,12 +5280,15 @@ public class MainActivity extends Activity {
         currentAction = StopReason.SYNTHESIZING;
         setInputEditable(false, "生成中");   // 生成期间禁止改文本，否则分段和音频对不上
         final String shortName = getSelectedShortName();
+        final boolean workshopVoice = WorkshopVoices.isWorkshopVoice(shortName);
         final int finalRate = ratePercent;
-        final boolean useLaoxia = TtsRouteSettings.isLaoxia(this);
+        final boolean useLaoxia = WorkshopVoices.shouldUseLaoxia(
+            TtsRouteSettings.isLaoxia(this), shortName);
         final int pitchHz = TtsRouteSettings.getPitchHz(this);
         final String voiceStyle = TtsRouteSettings.getStyle(this);
         final int chunkSize = useLaoxia ? TtsRouteSettings.LAOXIA_CHUNK_SIZE : MAX_CHUNK_SIZE;
-        log("INFO", "语音线路：" + TtsRouteSettings.describe(this) + "，分段上限 " + chunkSize + " 字");
+        log("INFO", "语音线路：" + (workshopVoice ? "工坊专属音色 → 老夏语音工坊"
+            : TtsRouteSettings.describe(this)) + "，分段上限 " + chunkSize + " 字");
 
         workerThread = new Thread(new Runnable() {
 				@Override public void run() {
@@ -5356,8 +5379,9 @@ public class MainActivity extends Activity {
 							}
 
 							// 微软直连：失败不中断整体，最多试 2 轮（每轮内部自带 3 次重试），仍失败则跳过该段
+							// 工坊专属音色微软直连没有，不做无意义的直连重试
 							for (int round = 1; round <= 2 && !segOk; round++) {
-								if (userStopped) break;
+								if (userStopped || workshopVoice) break;
 								try {
 									DirectEdgeTTS.synthesize(voice, pieces.get(i), out, 20000, edgeLog,
 										finalRate);

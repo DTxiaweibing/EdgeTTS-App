@@ -52,6 +52,38 @@ public class TtsTimingTest {
     }
 
     @Test
+    public void punctuationGetsLongerWeightThanChineseChar() {
+        List<String> words = new ArrayList<String>();
+        List<long[]> bounds = new ArrayList<long[]>();
+        TtsTiming.estimate("你好，世界。", 10000, words, bounds);
+
+        int han = words.indexOf("好");
+        int comma = words.indexOf("，");
+        int period = words.indexOf("。");
+        long hanMs = bounds.get(han)[1] - bounds.get(han)[0];
+        long commaMs = bounds.get(comma)[1] - bounds.get(comma)[0];
+        long periodMs = bounds.get(period)[1] - bounds.get(period)[0];
+
+        assertTrue(commaMs > hanMs * 1.4);
+        assertTrue(periodMs > commaMs * 1.4);
+    }
+
+    @Test
+    public void latinWordWeightDoesNotScaleByEveryLetter() {
+        List<String> words = new ArrayList<String>();
+        List<long[]> bounds = new ArrayList<long[]>();
+        TtsTiming.estimate("你 hello 好 们", 10000, words, bounds);
+
+        int han = words.indexOf("好");
+        int hello = words.indexOf("hello");
+        long hanMs = bounds.get(han)[1] - bounds.get(han)[0];
+        long helloMs = bounds.get(hello)[1] - bounds.get(hello)[0];
+
+        assertTrue(helloMs > hanMs * 1.5);
+        assertTrue(helloMs < hanMs * 4.0);
+    }
+
+    @Test
     public void estimateClearsOutputsAndHandlesBlank() {
         List<String> words = new ArrayList<String>(Arrays.asList("old"));
         List<long[]> bounds = new ArrayList<long[]>();

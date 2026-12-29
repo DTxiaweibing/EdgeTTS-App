@@ -59,7 +59,7 @@
   - `public static boolean isTurnEnd(String message)`（`message.contains("Path:turn.end")`）
 - Consumes: `com.alibaba.fastjson`、现有 `DirectEdgeTTS` 常量语义。
 
-- [ ] **Step 1: 写失败测试** `EdgeTtsProtocolTest.java`
+- [x] **Step 1: 写失败测试** `EdgeTtsProtocolTest.java`
 
 ```java
 package io.github.myapp;
@@ -126,21 +126,21 @@ public class EdgeTtsProtocolTest {
 }
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `$env:GRADLE_USER_HOME='D:\EdgeTTS-App\.gradle-home'; cd D:\EdgeTTS-App; .\gradlew.bat --no-daemon -q testDebugUnitTest --tests "io.github.myapp.EdgeTtsProtocolTest"`
 Expected: 编译失败 `EdgeTtsProtocol` 不存在。
 
-- [ ] **Step 3: 实现 `EdgeTtsProtocol` 并改 `DirectEdgeTTS` 调用它**
+- [x] **Step 3: 实现 `EdgeTtsProtocol` 并改 `DirectEdgeTTS` 调用它**
 
 按 Interfaces 实现纯 Java 类（无 `android.*` import）；`DirectEdgeTTS` 里 `AUDIO_HEADER_MARK/EDGE_URL_BASE/TRUSTED_CLIENT_TOKEN/CHROMIUM_FULL_VERSION/SEC_MS_GEC_VERSION`、URL 拼接、`audioFormat`、`ssml`/`ssmlHeadersPlusData`、`signedRate`/`signedVolume`、`escapeXml`、回调里的帧剥离与 metadata 解析改为调用 `EdgeTtsProtocol`，公开方法签名与 `lastWordBoundaries/lastWordTexts` 行为保持不变。
 
-- [ ] **Step 4: 跑测试 + 全量单测确认通过**
+- [x] **Step 4: 跑测试 + 全量单测确认通过**
 
 Run: `$env:GRADLE_USER_HOME='D:\EdgeTTS-App\.gradle-home'; cd D:\EdgeTTS-App; .\gradlew.bat --no-daemon -q testDebugUnitTest`
 Expected: 全量 PASS。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 cd /d/EdgeTTS-App && git add app/src/main/java/io/github/myapp/EdgeTtsProtocol.java app/src/main/java/io/github/myapp/DirectEdgeTTS.java app/src/test/java/io/github/myapp/EdgeTtsProtocolTest.java && git commit -m "refactor: 抽取 EdgeTtsProtocol 协议工具供批量与流式共用"
@@ -167,7 +167,7 @@ cd /d/EdgeTTS-App && git add app/src/main/java/io/github/myapp/EdgeTtsProtocol.j
   - `public long estimatedTotalMs()`（`completedMs + currentSegmentMs()`）
   - `public void reset()`
 
-- [ ] **Step 1: 写失败测试** `StreamDurationEstimatorTest.java`
+- [x] **Step 1: 写失败测试** `StreamDurationEstimatorTest.java`
 
 ```java
 package io.github.myapp;
@@ -198,9 +198,9 @@ public class StreamDurationEstimatorTest {
 }
 ```
 
-- [ ] **Step 2: 跑测试确认失败**（命令同上，`--tests "io.github.myapp.StreamDurationEstimatorTest"`）Expected: 类不存在。
-- [ ] **Step 3: 实现 `StreamDurationEstimator`**（字段 long/int，方法按 Interfaces；所有方法 synchronized 或仅由 worker 线程调用但加 synchronized 防御）。
-- [ ] **Step 4: 跑测试 PASS 并提交**，commit message `feat: 新增流式时长估算器 StreamDurationEstimator`。
+- [x] **Step 2: 跑测试确认失败**（命令同上，`--tests "io.github.myapp.StreamDurationEstimatorTest"`）Expected: 类不存在。
+- [x] **Step 3: 实现 `StreamDurationEstimator`**（字段 long/int，方法按 Interfaces；所有方法 synchronized 或仅由 worker 线程调用但加 synchronized 防御）。
+- [x] **Step 4: 跑测试 PASS 并提交**，commit message `feat: 新增流式时长估算器 StreamDurationEstimator`。
 
 ---
 
@@ -220,7 +220,7 @@ public class StreamDurationEstimatorTest {
   - `public boolean isAligned()`（非空且最后一条 charPos > fullText.length()*0.5）
   - `public void alignByRatioIfNeeded()`（entries 非空且 `!isAligned()` 时把第 i 条 charPos 设为 `fullText.length() * i / n`）
 
-- [ ] **Step 1: 写失败测试** `StreamWordMapperTest.java`
+- [x] **Step 1: 写失败测试** `StreamWordMapperTest.java`
 
 ```java
 package io.github.myapp;
@@ -265,7 +265,7 @@ public class StreamWordMapperTest {
 }
 ```
 
-- [ ] **Step 2: 跑测试确认失败**；Step 3 实现；Step 4 PASS；Step 5 提交 `feat: 新增流式 WordBoundary 映射器 StreamWordMapper`。
+- [x] **Step 2: 跑测试确认失败**；Step 3 实现；Step 4 PASS；Step 5 提交 `feat: 新增流式 WordBoundary 映射器 StreamWordMapper`。
 
 ---
 
@@ -288,8 +288,8 @@ public class StreamWordMapperTest {
   - `public synchronized void close() throws java.io.IOException`（幂等，关流；close 后 `awaitData` 不再阻塞，`finished=true`）
   - `public java.io.File file()`
 
-- [ ] **Step 1: 写失败测试** `StreamingBufferTest.java`（JUnit `TemporaryFolder`；断言：append 前 `readAt(0,..)==0`；append 后只读到已发布长度；`awaitData` 唤醒；`finish` 后等待返回；close 幂等；并发：线程 A 先 `awaitData(0, 2000)` 线程 B append 后 A 能读到）。
-- [ ] **Step 2: 跑测试确认失败**；Step 3 实现（`FileOutputStream` 顺序写 + 独立 `RandomAccessFile` 读，或 `RandomAccessFile` 单文件读写指针每次 seek）；Step 4 PASS；Step 5 提交 `feat: 新增流式缓存缓冲 StreamingBuffer`。
+- [x] **Step 1: 写失败测试** `StreamingBufferTest.java`（JUnit `TemporaryFolder`；断言：append 前 `readAt(0,..)==0`；append 后只读到已发布长度；`awaitData` 唤醒；`finish` 后等待返回；close 幂等；并发：线程 A 先 `awaitData(0, 2000)` 线程 B append 后 A 能读到）。
+- [x] **Step 2: 跑测试确认失败**；Step 3 实现（`FileOutputStream` 顺序写 + 独立 `RandomAccessFile` 读，或 `RandomAccessFile` 单文件读写指针每次 seek）；Step 4 PASS；Step 5 提交 `feat: 新增流式缓存缓冲 StreamingBuffer`。
 
 ---
 
@@ -310,7 +310,7 @@ public class StreamWordMapperTest {
   - `public void stop()`（幂等：停 accept、关所有连接 socket 与 server socket、唤醒阻塞）
 - 行为：每个连接读请求头（记录首行与 `Range`，忽略 Range 一律从 0 返回）→ 写 `HTTP/1.0 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n`（无 Content-Length）→ 循环：`awaitData(sent, 200)`，`readAt(sent, buf)`，>0 则 `out.write + flush` 并累加 sent；写完后若 `buffer.isFinished() && sent >= buffer.writtenLength()` 则退出循环关闭 socket（EOF）。停止时退出线程。
 
-- [ ] **Step 1: 写失败测试** `LocalAudioBridgeTest.java`
+- [x] **Step 1: 写失败测试** `LocalAudioBridgeTest.java`
 
 ```java
 package io.github.myapp;
@@ -364,7 +364,7 @@ public class LocalAudioBridgeTest {
 }
 ```
 
-- [ ] **Step 2: 跑测试确认失败**；Step 3 实现（线程模型：accept 线程 + 每连接线程，连接 socket 列表同步保护，`stop()` 关闭全部；R6 记录 `onClosed/onAcceptError` 不静默）；Step 4 PASS 并跑全量；Step 5 提交 `feat: 新增本地 HTTP 流式桥接 LocalAudioBridge`。
+- [x] **Step 2: 跑测试确认失败**；Step 3 实现（线程模型：accept 线程 + 每连接线程，连接 socket 列表同步保护，`stop()` 关闭全部；R6 记录 `onClosed/onAcceptError` 不静默）；Step 4 PASS 并跑全量；Step 5 提交 `feat: 新增本地 HTTP 流式桥接 LocalAudioBridge`。
 
 ---
 
@@ -387,7 +387,7 @@ public class LocalAudioBridgeTest {
   - `public void start() throws Exception`（阻塞单段：连接→发 config/SSML→收帧调 `listener.onAudio`、metadata 调 `listener.onWordBoundary`→`turn.end`/正常关闭返回；连接阶段失败重试 3 次，每次 `EdgeTtsClock.resetSync()` + 800ms 间隔；已收到音频后失败/取消不重试：取消时直接返回不抛，失败抛 `RuntimeException(原因)`）
   - `public void cancel()`（线程安全：置取消位并 `close()` 当前 WebSocket；终态回调/返回幂等）
 
-- [ ] **Step 1: 写失败测试** `EdgeStreamClientTest.java`（本地 `org.java_websocket.server.WebSocketServer` 起随机端口，收到 `Path:ssml` 文本后：发 1 条 metadata 文本（WordBoundary 对象格式）+ 2 条带 `Path:audio\r\n` 头的二进制帧 + 一条 `Path:turn.end`；断言 client `start()` 返回后收到拼接一致的音频字节与 1 个词边界 `[100,600,"清晨"]`；另一用例：server 首连接即关闭 → `start()` 抛异常且尝试次数 ≥1；本地端口不可用场景用关闭的 server 端口验证抛异常不含取消）。
+- [x] **Step 1: 写失败测试** `EdgeStreamClientTest.java`（本地 `org.java_websocket.server.WebSocketServer` 起随机端口，收到 `Path:ssml` 文本后：发 1 条 metadata 文本（WordBoundary 对象格式）+ 2 条带 `Path:audio\r\n` 头的二进制帧 + 一条 `Path:turn.end`；断言 client `start()` 返回后收到拼接一致的音频字节与 1 个词边界 `[100,600,"清晨"]`；另一用例：server 首连接即关闭 → `start()` 抛异常且尝试次数 ≥1；本地端口不可用场景用关闭的 server 端口验证抛异常不含取消）。
 
 ```java
 // 测试核心断言（Step 1 完整实现用 WebSocketServer + CountDownLatch）
@@ -403,7 +403,7 @@ assertArrayEquals(new byte[]{0xFF, 0xF3, 1, 2, 0xFF, 0xF3, 3}, audio.toByteArray
 assertEquals(1, words.size()); assertEquals("清晨", texts.get(0));
 ```
 
-- [ ] **Step 2: 跑测试确认失败**；Step 3 实现（镜像 `DirectEdgeTTS.synthesizeOnce` 的 URL/headers/config/SSML/失败重试/close 语义；`onMessage(ByteBuffer)` 用 `EdgeTtsProtocol.audioFrameStart` 剥离并调 `listener.onAudio`；`onMessage(String)` 用 `EdgeTtsProtocol.parseWordBoundaries`/`isTurnEnd`；无 `android.*` import；`CountDownLatch` 等完成）；Step 4 PASS + 全量；Step 5 提交 `feat: 新增 Edge WebSocket 流式客户端 EdgeStreamClient`。
+- [x] **Step 2: 跑测试确认失败**；Step 3 实现（镜像 `DirectEdgeTTS.synthesizeOnce` 的 URL/headers/config/SSML/失败重试/close 语义；`onMessage(ByteBuffer)` 用 `EdgeTtsProtocol.audioFrameStart` 剥离并调 `listener.onAudio`；`onMessage(String)` 用 `EdgeTtsProtocol.parseWordBoundaries`/`isTurnEnd`；无 `android.*` import；`CountDownLatch` 等完成）；Step 4 PASS + 全量；Step 5 提交 `feat: 新增 Edge WebSocket 流式客户端 EdgeStreamClient`。
 
 ---
 
@@ -435,8 +435,8 @@ assertEquals(1, words.size()); assertEquals("清晨", texts.get(0));
     - `public boolean tryAcquire(long nowMs)`（首次或距上次 ≥400ms 返回 true 并记录 nowMs，否则 false）
     - `public void reset()`
 
-- [ ] **Step 1: 写失败测试**：状态机覆盖（初始 NONE/IDLE、canExport 仅 GENERATED/STREAM_CACHED、canStreamNow 的 5 个 false 条件逐一无音频点播放拒绝、完整流式链 `markConnecting→markReceiving→markReceivingDone→markPostProcessing→markCompleted` 后 `audioState=STREAM_CACHED/canExport=true`、`markCancelled(false)`→NONE、`markCancelled(true)`→STREAM_CACHED、非法迁移如 IDLE 直接 `markReceiving`/`markCompleted` 抛异常、`markFailed` 回 NONE）；`PlayClickGuardTest`：`tryAcquire(1000)=true; tryAcquire(1399)=false; tryAcquire(1400)=true; reset 后可再取`。
-- [ ] **Step 2: 跑测试确认失败**；Step 3 实现；Step 4 PASS；Step 5 提交 `feat: 新增显式音频/流式状态机与播放防抖`。
+- [x] **Step 1: 写失败测试**：状态机覆盖（初始 NONE/IDLE、canExport 仅 GENERATED/STREAM_CACHED、canStreamNow 的 5 个 false 条件逐一无音频点播放拒绝、完整流式链 `markConnecting→markReceiving→markReceivingDone→markPostProcessing→markCompleted` 后 `audioState=STREAM_CACHED/canExport=true`、`markCancelled(false)`→NONE、`markCancelled(true)`→STREAM_CACHED、非法迁移如 IDLE 直接 `markReceiving`/`markCompleted` 抛异常、`markFailed` 回 NONE）；`PlayClickGuardTest`：`tryAcquire(1000)=true; tryAcquire(1399)=false; tryAcquire(1400)=true; reset 后可再取`。
+- [x] **Step 2: 跑测试确认失败**；Step 3 实现；Step 4 PASS；Step 5 提交 `feat: 新增显式音频/流式状态机与播放防抖`。
 
 ---
 
@@ -463,8 +463,8 @@ assertEquals(1, words.size()); assertEquals("清晨", texts.get(0));
     - worker 线程名 `EdgeStream-worker`。
   - `wordBoundariesSnapshot()` 在 session 锁内对 `mapper.entries()` 做深拷贝返回（供 UI 线程/后处理 worker 安全读取；MainActivity 负责复制到 `mergedWordBoundaries`）。
 
-- [ ] **Step 1: 写失败测试** `StreamingSessionTest.java`（用 `TemporaryFolder` + 假 `SegmentStreamFactory`：两段分别 emit 3 字节 audio（`{FF,F3,1}` / `{FF,F3,2}`）、词边界 `(0,100,"第一句")` / `(0,200,"第二句")`，文本 `"第一句。第二句。"`；`start()` 后等 `onAllSegmentsReceived` 的 `CountDownLatch(2s)` 断言：raw 文件字节按顺序 == 6 字节；`estimator` 总时长=completedMs；`wordBoundariesSnapshot()` 两条：第 1 条 `[0,100,0]`，第 2 条 start = 第一段时长（>=100）且 charPos=4；`buffer.isFinished()`；另一用例：假流在第一段 emit 2 字节后抛异常 → `onFailed` 回调、raw 文件已删除、state FAILED、audioState NONE；另一用例：假流阻塞在 `start()` 内，`cancel()` 后 `onCancelledBeforeReceived`、raw 删除、state CANCELLED；另：先让所有段完成再 `cancel()` → `isCancelled()` 且 raw 文件仍存在、state CANCELLED、未触发 `onCancelledBeforeReceived`）。
-- [ ] **Step 2: 跑测试确认失败**；Step 3 实现（注意 `cancel` 与 worker 终态同步锁、回调只发一次用 AtomicBoolean；`listener.onLog` 不强制）；Step 4 PASS + 全量；Step 5 提交 `feat: 新增流式会话编排 StreamingSession`。
+- [x] **Step 1: 写失败测试** `StreamingSessionTest.java`（用 `TemporaryFolder` + 假 `SegmentStreamFactory`：两段分别 emit 3 字节 audio（`{FF,F3,1}` / `{FF,F3,2}`）、词边界 `(0,100,"第一句")` / `(0,200,"第二句")`，文本 `"第一句。第二句。"`；`start()` 后等 `onAllSegmentsReceived` 的 `CountDownLatch(2s)` 断言：raw 文件字节按顺序 == 6 字节；`estimator` 总时长=completedMs；`wordBoundariesSnapshot()` 两条：第 1 条 `[0,100,0]`，第 2 条 start = 第一段时长（>=100）且 charPos=4；`buffer.isFinished()`；另一用例：假流在第一段 emit 2 字节后抛异常 → `onFailed` 回调、raw 文件已删除、state FAILED、audioState NONE；另一用例：假流阻塞在 `start()` 内，`cancel()` 后 `onCancelledBeforeReceived`、raw 删除、state CANCELLED；另：先让所有段完成再 `cancel()` → `isCancelled()` 且 raw 文件仍存在、state CANCELLED、未触发 `onCancelledBeforeReceived`）。
+- [x] **Step 2: 跑测试确认失败**；Step 3 实现（注意 `cancel` 与 worker 终态同步锁、回调只发一次用 AtomicBoolean；`listener.onLog` 不强制）；Step 4 PASS + 全量；Step 5 提交 `feat: 新增流式会话编排 StreamingSession`。
 
 ---
 
@@ -506,14 +506,14 @@ assertEquals(1, words.size()); assertEquals("清晨", texts.get(0));
 </network-security-config>
 ```
 
-- [ ] **Step 1: 加网络配置与状态成员**（Manifest 配置、字段、wireStateTransitions、setAudioState、refreshPlayButton/replay/updateUiState/doSave 状态化改造）。
-- [ ] **Step 2: 编译 + 全量单测**
+- [x] **Step 1: 加网络配置与状态成员**（Manifest 配置、字段、wireStateTransitions、setAudioState、refreshPlayButton/replay/updateUiState/doSave 状态化改造）。
+- [x] **Step 2: 编译 + 全量单测**
 
 Run: `$env:GRADLE_USER_HOME='D:\EdgeTTS-App\.gradle-home'; cd D:\EdgeTTS-App; .\gradlew.bat --no-daemon -q testDebugUnitTest`
 Expected: 全量 PASS（无单测回归；新增 Android 接线靠编译通过）。
 
-- [ ] **Step 3: 接入 `startStreamingPlayback`/`startStreamingPlayer` 与 `StreamingSession.Listener` 回调**（`onBridgeReady→uiHandler.post(startStreamingPlayer)`、`onSegmentStarted→状态「流式加载中… i/total」`、`onAllSegmentsReceived→uiHandler.post(startStreamPostProcessing)`、`onCancelledBeforeReceived→uiHandler.post(resetAfterStreamCancel)`、`onFailed→uiHandler.post(showStreamFailed)`、`onLog→log("STREAM", ...)`）。`resetAfterStreamCancel`：`streamingSession=null`、`streamState` 已为 NONE、`setPlayerState(IDLE)`、`hideProgress()`、封面 `resetRotation()`、`setAudioState(NONE)`、`updateUiState(false)`、状态「已停止」。
-- [ ] **Step 4: 提交** `feat: 接入流式状态模型与播放入口（未收完停止复位）`（编译通过 + 全量测试 PASS 后）。
+- [x] **Step 3: 接入 `startStreamingPlayback`/`startStreamingPlayer` 与 `StreamingSession.Listener` 回调**（`onBridgeReady→uiHandler.post(startStreamingPlayer)`、`onSegmentStarted→状态「流式加载中… i/total」`、`onAllSegmentsReceived→uiHandler.post(startStreamPostProcessing)`、`onCancelledBeforeReceived→uiHandler.post(resetAfterStreamCancel)`、`onFailed→uiHandler.post(showStreamFailed)`、`onLog→log("STREAM", ...)`）。`resetAfterStreamCancel`：`streamingSession=null`、`streamState` 已为 NONE、`setPlayerState(IDLE)`、`hideProgress()`、封面 `resetRotation()`、`setAudioState(NONE)`、`updateUiState(false)`、状态「已停止」。
+- [x] **Step 4: 提交** `feat: 接入流式状态模型与播放入口（未收完停止复位）`（编译通过 + 全量测试 PASS 后）。
 
 ---
 
@@ -539,18 +539,18 @@ Expected: 全量 PASS（无单测回归；新增 Android 接线靠编译通过�
   - `onDestroy()` / `onCreate` 初始化：`onCreate` 末尾清理 `getCacheDir()/tts_stream/` 残留 `stream_*.mp3` 与 `edge_stream_*_norm.mp3`；`onDestroy` 中 `if (streamingSession != null) streamingSession.cancel();`。
   - `STREAM_CACHED` 后 `replay()` 走原确认框 → `startPlaybackNow()` → `mergedAudioFile` 存在 → `playMerged(mergedAudioFile)`（`playingStreamingSource=false`）；`doSave()` 走现有 merged/mixed 路径，无需流式分支（`audioSourceText`/`mergedWordBoundaries`/`mergedTotalDurationMs` 已按上登记）。
 
-- [ ] **Step 1: 编译现状检查**（Task 9 已通过；本任务按上述接口实现，全部方法 ≤50 行，超过则拆私有小方法如 `applyPreparedState(mp, streaming)`、`promoteRawFallback(session)`、`cleanupStreamTempFiles()`）。
-- [ ] **Step 2: 编译 + 全量单测**
+- [x] **Step 1: 编译现状检查**（Task 9 已通过；本任务按上述接口实现，全部方法 ≤50 行，超过则拆私有小方法如 `applyPreparedState(mp, streaming)`、`promoteRawFallback(session)`、`cleanupStreamTempFiles()`）。
+- [x] **Step 2: 编译 + 全量单测**
 
 Run: `$env:GRADLE_USER_HOME='D:\EdgeTTS-App\.gradle-home'; cd D:\EdgeTTS-App; .\gradlew.bat --no-daemon -q testDebugUnitTest`
 Expected: 全量 PASS。
 
-- [ ] **Step 3: 代码规范检查**
+- [x] **Step 3: 代码规范检查**
 
 Run: `pwsh -NoProfile -File 'C:\Users\Administrator\.agents\skills\code-standards\scripts\check-limits.ps1'`
 Expected: 新增文件全部通过（≤500 行、函数 ≤50 行）；`MainActivity.java` 保持既有豁免。
 
-- [ ] **Step 4: 提交** `feat: 完成流式播放内核共用、停止清理与后处理导出`
+- [x] **Step 4: 提交** `feat: 完成流式播放内核共用、停止清理与后处理导出`
 
 ---
 
@@ -559,23 +559,32 @@ Expected: 新增文件全部通过（≤500 行、函数 ≤50 行）；`MainAct
 **Files:**
 - No new source; build artifact: `app/build/outputs/apk/release/app-release.apk`（复制到 `%TEMP%\opencode\EdgeTTS-test-streaming.apk`）
 
-- [ ] **Step 1: 全量单测**
+- [x] **Step 1: 全量单测**
 
 Run: `$env:GRADLE_USER_HOME='D:\EdgeTTS-App\.gradle-home'; cd D:\EdgeTTS-App; .\gradlew.bat --no-daemon -q testDebugUnitTest`
 Expected: 全部 PASS（含新增 `EdgeTtsProtocolTest`、`StreamDurationEstimatorTest`、`StreamWordMapperTest`、`StreamingBufferTest`、`LocalAudioBridgeTest`、`EdgeStreamClientTest`、`StreamingStateMachineTest`、`PlayClickGuardTest`、`StreamingSessionTest` 及存量测试）。
 
-- [ ] **Step 2: 构建测试 APK（不升版本号）**
+- [x] **Step 2: 构建测试 APK（不升版本号）**
 
 Run: `$env:GRADLE_USER_HOME='D:\EdgeTTS-App\.gradle-home'; cd D:\EdgeTTS-App; .\gradlew.bat --no-daemon -q assembleRelease`
 Expected: BUILD SUCCESSFUL；复制 `app\build\outputs\apk\release\app-release.apk` 为 `C:\Users\Administrator\AppData\Local\Temp\opencode\EdgeTTS-test-streaming.apk`（若 release 需签名沿用现有 `keystore.properties`）。
 
-- [ ] **Step 3: 真机验收（spec 7.2 十项）**
+- [ ] **Step 3: 真机验收（spec 7.2 十项）**（待用户真机验收）
 
 逐项验证并记录：短文本流式起播、长文本多段无间隙、暂停后台收完/续播/停止删除未收完、断网失败可重试、收完后响度校准+BGM 导出与批量一致且复播走本地规范文件、连点播放无双流、文本改动确认框、老夏线路提示、批量生成回归、封面/音量/后台对齐/高亮。未通过则修复并重跑对应单测与设备验证。
 
-- [ ] **Step 4: 提交计划勾选与最终改动（本地，不推送）**
+- [x] **Step 4: 提交计划勾选与最终改动（本地，不推送）**
 
 ```bash
 cd /d/EdgeTTS-App && git add -A app/src docs/superpowers/plans && git commit -m "feat: 实现流式播放（本地 HTTP 桥 + MediaPlayer 共用内核）"
 ```
 （若用户真机未确认，不 push/tag/Release/R2；版本号保持 1.5/6，待用户确认后再按发布流程升版本与更新站点。）
+
+---
+
+## 实现状态（2026-12-30）
+
+- Task 1–10、Task 11 Step 1/2/4 已完成：226 个 JVM 单测全过（37 个测试类，0 失败）。
+- `check-limits.ps1`：本次新增文件全部通过（≤500 行 / 函数 ≤50 行）；`MainActivity.java` 沿用既有豁免。存量 Mp3Tag/AudioMetaPanel 等超限项未改动。
+- 测试 APK：`C:\Users\Administrator\AppData\Local\Temp\opencode\EdgeTTS-test-streaming.apk`（版本保持 1.5/6，未推送、未发布）。
+- Task 11 Step 3 真机十项验收待用户执行确认；通过后再进入发布流程。

@@ -232,6 +232,8 @@ public class MainActivity extends Activity {
     private volatile boolean playingStreamingSource = false;
     /** 流式起播时的全文快照，后处理/回退登记 audioSourceText 用。 */
     private String streamingSourceText = null;
+    /** 流式起播时的标记解析结果（display/synth/坐标映射），成功后清输入框用。 */
+    private volatile SpeechMarkup.Result streamingMarkup = null;
     /** 流式后处理 worker 与 UI 线程（停止回退）互斥用的锁，只包短临界区，不包 ffmpeg。 */
     private final Object streamPostLock = new Object();
 
@@ -325,10 +327,14 @@ public class MainActivity extends Activity {
                 try {
                     // 1. 用当前播放时间找对应的词，拿到精确字符位置
                     int charPos = findCharPosByTime(pos);
-                    // 兜底：找不到就用时间比例
+                    // 兜底：找不到就用时间比例（按干净 display 长度算，输入框可能是 raw）
                     if (charPos < 0 && effectiveDur > 0) {
-                        charPos = (int) (etInput.getText().length() * ((float) pos / effectiveDur));
+                        int displayLen = SpeechMarkup.parse(
+                            etInput.getText().toString()).displayText.length();
+                        charPos = (int) (displayLen * ((float) pos / effectiveDur));
                     }
+                    // 流式期间输入框可能仍是带标记 raw，把 display 坐标换算到输入框坐标
+                    if (charPos >= 0) charPos = toBoxIndex(charPos);
                     android.text.Layout layout = etInput.getLayout();
                     if (layout != null && charPos >= 0) {
                         // 2. 滚动：把当前词所在行滚到视口约 1/3 处
@@ -410,6 +416,15 @@ public class MainActivity extends Activity {
             else hi = mid - 1;
         }
         return (int) mergedWordBoundaries.get(ans)[2];
+    }
+
+    /** display 坐标 → 输入框当前文本坐标；输入框仍是带标记 raw 时换算，否则原样 clamp。 */
+    private int toBoxIndex(int displayIndex) {
+        if (etInput == null || etInput.getText() == null) return Math.max(0, displayIndex);
+        String box = etInput.getText().toString();
+        SpeechMarkup.Result parsed = SpeechMarkup.parse(box);
+        if (!parsed.hasMarkers()) return Math.max(0, Math.min(displayIndex, box.length()));
+        return Math.max(0, Math.min(parsed.rawIndexForDisplay(displayIndex), box.length()));
     }
 
     /**
@@ -6406,8 +6421,9 @@ public class MainActivity extends Activity {
     /** 无音频时点「播放」→ 微软直连流式起播（边收边播）。只在 UI 线程调用。 */
     private void startStreamingPlayback() {
         if (streamStarting) return;
-        final String text = etInput.getText().toString();
-        if (text.trim().isEmpty() || showingLostPlaceholder) {
+        final String raw = currentSourceText();
+        final SpeechMarkup.Result markup = SpeechMarkup.parse(raw);
+        if (markup.displayText.trim().isEmpty() || showingLostPlaceholder) {
             showToast("请先输入或导入文本");
             return;
         }
@@ -6416,13 +6432,14 @@ public class MainActivity extends Activity {
             cancelStreamingSessionIfAny();
             final String shortName = getSelectedShortName();
             final io.github.whitemagic2014.tts.bean.Voice voice = findVoiceByName(shortName);
-            List<String> pieces = splitTextChecked(text, MAX_CHUNK_SIZE);
+            List<String> pieces = splitTextChecked(markup.synthText, MAX_CHUNK_SIZE);
             if (pieces == null || pieces.isEmpty()) return;
             clearAudioModelForStreaming();
             userStopped = false;
             previewMode = false;
-            streamingSourceText = text;
-            audioSourceText = text;
+            streamingSourceText = raw;
+            streamingMarkup = markup;
+            audioSourceText = raw;
             streamState.markConnecting();
             setAudioState(AudioState.STREAMING);
             currentAction = StopReason.PLAYING;
@@ -6431,7 +6448,7 @@ public class MainActivity extends Activity {
             tvStatus.setText("流式加载中…");
             StreamUiListener lis = new StreamUiListener();
             StreamingSession session = new StreamingSession(getCacheDir(), voice.getLocale(),
-                voice.getName(), ratePercent, text, pieces, 20000,
+                voice.getName(), ratePercent, markup, pieces, 20000,
                 EdgeStreamClient.DEFAULT_FACTORY, lis);
             lis.bind(session);
             streamingSession = session;
@@ -6669,14 +6686,17 @@ public class MainActivity extends Activity {
             return;
         }
         synchronized (streamPostLock) {
+            final SpeechMarkup.Result markup = streamingMarkup;
+            final String rawText = streamingSourceText;
+            final String display = markup != null ? markup.displayText : rawText;
             mergedAudioFile = raw;
             List<long[]> copy = s.wordBoundariesSnapshot();
             mergedWordBoundaries.clear();
             for (long[] e : copy) mergedWordBoundaries.add(e);
             mergedTotalDurationMs = (int) s.estimator().completedMs();
             chunks.clear();
-            chunks.add(new Chunk(raw, streamingSourceText, 0));
-            audioSourceText = streamingSourceText;
+            chunks.add(new Chunk(raw, display, 0));
+            audioSourceText = rawText;
             hasExactWordMap = true;
             mixedAudioData = null;
             failedSegments.clear();
@@ -6828,6 +6848,9 @@ public class MainActivity extends Activity {
     private void postCompleteOnUi(final StreamingSession session, final File canonical,
                                   final List<long[]> boundaries) {
         if (streamState.streamState() != StreamState.COMPLETED) return;
+        final SpeechMarkup.Result markup = streamingMarkup;
+        final String raw = streamingSourceText;
+        final String display = markup != null ? markup.displayText : raw;
         synchronized (streamPostLock) {
             mergedWordBoundaries.clear();
             for (long[] e : boundaries) mergedWordBoundaries.add(e);
@@ -6835,11 +6858,12 @@ public class MainActivity extends Activity {
             mergedTotalDurationMs = probed > 0
                 ? (int) probed : (int) session.estimator().completedMs();
             chunks.clear();
-            chunks.add(new Chunk(canonical, streamingSourceText, 0));
-            audioSourceText = streamingSourceText;
+            chunks.add(new Chunk(canonical, display, 0));
+            audioSourceText = raw;
             hasExactWordMap = true;
             failedSegments.clear();
         }
+        if (markup != null) commitDisplayAfterSuccess(raw, markup); // 成功才清输入框
         boolean idle = playerState == PlayerState.IDLE;
         if (idle) {
             if (streamingSession == session) releaseStreamingSessionAfterComplete(session);

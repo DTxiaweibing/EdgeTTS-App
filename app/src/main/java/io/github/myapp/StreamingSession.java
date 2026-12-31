@@ -26,7 +26,7 @@ public final class StreamingSession {
     private final String locale;
     private final String voiceName;
     private final int ratePercent;
-    private final String fullText;
+    private final SpeechMarkup.Result markup;
     private final List<String> pieces;
     private final int connectTimeoutMs;
     private final SegmentStreamFactory streamFactory;
@@ -49,19 +49,19 @@ public final class StreamingSession {
     private boolean cancelHandled = false;
 
     public StreamingSession(File cacheDir, String locale, String voiceName, int ratePercent,
-                            String fullText, List<String> pieces, int connectTimeoutMs,
+                            SpeechMarkup.Result markup, List<String> pieces, int connectTimeoutMs,
                             SegmentStreamFactory streamFactory, Listener listener) {
         this.cacheDir = cacheDir;
         this.locale = locale;
         this.voiceName = voiceName;
         this.ratePercent = ratePercent;
-        this.fullText = fullText == null ? "" : fullText;
+        this.markup = markup == null ? SpeechMarkup.parse("") : markup;
         this.pieces = pieces == null
             ? new ArrayList<String>() : new ArrayList<String>(pieces);
         this.connectTimeoutMs = connectTimeoutMs;
         this.streamFactory = streamFactory;
         this.listener = listener;
-        this.mapper = new StreamWordMapper(this.fullText);
+        this.mapper = new StreamWordMapper(this.markup);
     }
 
     /** 同步准备临时文件/缓冲/本地桥；返回时桥已绑定端口并回调 onBridgeReady。 */

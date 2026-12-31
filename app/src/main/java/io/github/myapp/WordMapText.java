@@ -23,9 +23,25 @@ public final class WordMapText {
      */
     public static String build(int totalDurationMs, int textLen, String fullText,
                                List<long[]> boundaries) {
+        return build(totalDurationMs, textLen, fullText, boundaries, fullText);
+    }
+
+    /**
+     * 构造映射表纯文本：原文用展示文本，指纹可来自带标记的原始文本。
+     *
+     * @param totalDurationMs 媒体总时长（毫秒）
+     * @param textLen         展示文本长度；传负数时按 displayText.length() 计算
+     * @param displayText     展示给用户的原文（不含标记）
+     * @param boundaries      词边界，每项 {startMs, endMs, charPos}
+     * @param hashSourceText  指纹来源原文；为 null 时用 displayText
+     * @return 映射表文本；边界为空时返回 null
+     */
+    public static String build(int totalDurationMs, int textLen, String displayText,
+                               List<long[]> boundaries, String hashSourceText) {
         if (boundaries == null || boundaries.isEmpty()) return null;
-        String text = fullText == null ? "" : fullText;
+        String text = displayText == null ? "" : displayText;
         int len = textLen < 0 ? text.length() : textLen;
+        String hashSource = hashSourceText == null ? text : hashSourceText;
         StringBuilder sb = new StringBuilder();
         String b64 = "";
         try {
@@ -34,7 +50,7 @@ public final class WordMapText {
         } catch (Throwable ignored) {}
         sb.append(totalDurationMs).append('|')
           .append(len).append('|')
-          .append(textHash(text)).append('|')
+          .append(textHash(hashSource)).append('|')
           .append(b64).append('\n');
         for (long[] wb : boundaries) {
             if (wb == null || wb.length < 3) continue;

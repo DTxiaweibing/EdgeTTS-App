@@ -1474,7 +1474,7 @@ public class MainActivity extends Activity {
             sb.append("已经有一个同名文件，但内容不一样：\n");
             sb.append("  旧文件    ").append(name).append("\n");
             if (c.oldTextLen > 0) sb.append("  旧内容    ").append(c.oldTextLen).append(" 字\n");
-            sb.append("  当前内容  ").append(currentText.length()).append(" 字\n");
+            sb.append("  当前内容  ").append(SpeechMarkup.parse(currentText).displayText.length()).append(" 字\n");
             sb.append("\n要继续生成，必须先删除旧的那一份。");
         } else {
             sb.append("这段内容之前已经生成过了，只是文件名不同：\n");
@@ -7147,7 +7147,10 @@ public class MainActivity extends Activity {
             showToastLong("导入的音频副本已被清理，请重新选择");
             return;
         }
-        final String lyrics = showingLostPlaceholder ? "" : etInput.getText().toString();
+        // 输入框里可能是带标记 raw：歌词/映射/标签一律用 display，raw 只作指纹。
+        final String rawLyrics = showingLostPlaceholder ? "" : currentSourceText();
+        final SpeechMarkup.Result lyricMarkup = SpeechMarkup.parse(rawLyrics);
+        final String lyrics = lyricMarkup.displayText;
         final boolean hasLyrics = lyrics != null && lyrics.trim().length() > 0;
         log("INFO", "★加工开始★ source=" + sourcePath
             + " 干净副本=" + cleanPath + "(" + clean.length() + "B)"
@@ -7169,7 +7172,7 @@ public class MainActivity extends Activity {
                     Mp3Tag.Tags origTags = loadedTags;
                     boolean bgmOn = BgmSettings.hasMusic(MainActivity.this);
                     boolean lyricsUnchanged = hasLyrics && origTags != null
-                        && importedOriginalText != null && lyrics.equals(importedOriginalText);
+                        && importedOriginalText != null && rawLyrics.equals(importedOriginalText);
                     boolean metaChanged = !sameAudioMeta(origTags, meta);
                     boolean lyricsChanged = hasLyrics
                         ? !lyricsUnchanged
@@ -7229,7 +7232,7 @@ public class MainActivity extends Activity {
                             }
                             if (mapText == null) {
                                 List<long[]> boundaries = LyricLines.buildProportionalBoundaries(lyrics, (int) duration);
-                                mapText = WordMapText.build((int) duration, lyrics.length(), lyrics, boundaries);
+                                mapText = WordMapText.build((int) duration, lyrics.length(), lyrics, boundaries, rawLyrics);
                                 if (meta.writeSylt) {
                                     syltFrame = SyltLyrics.buildFrame(lyrics, boundaries, (int) duration);
                                     lrcText = LrcLyrics.buildText(lyrics, boundaries, (int) duration);
@@ -7279,9 +7282,9 @@ public class MainActivity extends Activity {
                     if (rebuild) {
                         try { meta.save(MainActivity.this); } catch (Throwable ignored) {}
                         loadedUsltLyrics = hasLyrics ? lrcText : null;
-                        importedOriginalText = hasLyrics ? lyrics : null;
+                        importedOriginalText = hasLyrics ? rawLyrics : null;
                         importedExactMap = hasLyrics && newTags.mapData != null && newTags.mapData.length() > 0;
-                        audioSourceText = hasLyrics ? lyrics : "";
+                        audioSourceText = hasLyrics ? rawLyrics : "";
                         if (hasLyrics) {
                             try { loadWordMap(out.getAbsolutePath(), null); } catch (Throwable t) {
                                 log("WARN", "回读新歌词映射表失败：" + t.getMessage());
@@ -7300,6 +7303,7 @@ public class MainActivity extends Activity {
                         currentAction = StopReason.NONE;
                         updateUiState(false);
                         setInputEditable(true);
+                        commitDisplayAfterSuccess(rawLyrics, lyricMarkup);
                         tvStatus.setText("已另存 ✓  " + new File(savedPath).getName());
                         showToastLong("已另存新文件：" + savedPath);
                     }});
@@ -7472,7 +7476,7 @@ public class MainActivity extends Activity {
             stopAll();
         }
         final String oldBaseName = importedBaseName;
-        final String textNow = showingLostPlaceholder ? "" : etInput.getText().toString();
+        final String textNow = showingLostPlaceholder ? "" : currentSourceText();
         clearImportedAudioState();
         // 歌词属于导入的 MP3，一并清空（含云端恢复出来的歌词 / 占位提示）
         clearTextLostPlaceholder();

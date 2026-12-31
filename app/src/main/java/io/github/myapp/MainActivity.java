@@ -5520,8 +5520,13 @@ public class MainActivity extends Activity {
 						final int total = pieces.size();
 						// 预计算每个 piece 在 synth 文本里的累计偏移 + 对应显示 offset
 						List<Integer> synthStarts = new ArrayList<Integer>(total);
-						int sc = 0;
-						for (String piece : pieces) { synthStarts.add(sc); sc += piece.length(); }
+						int cursor = 0;
+						for (String piece : pieces) {
+							int idx = markup.synthText.indexOf(piece, cursor);
+							if (idx < 0) idx = cursor; // 兜底
+							synthStarts.add(idx);
+							cursor = idx + piece.length();
+						}
 						List<Integer> offsets = new ArrayList<Integer>(total);
 						for (int i = 0; i < total; i++) offsets.add(markup.displayIndexFor(synthStarts.get(i)));
 						runOnUiThread(new Runnable() {

@@ -396,7 +396,10 @@ public class MainActivity extends Activity {
                 absPos = c.startOffset + (int) (c.text.length() * ratio);
             }
             try {
-                etInput.setSelection(Math.min(absPos, etInput.getText().length()));
+                String box = etInput.getText().toString();
+                SpeechMarkup.Result boxMarkup = boxMarkupForBox(box);
+                absPos = toBoxIndex(box, boxMarkup, absPos);
+                etInput.setSelection(Math.min(absPos, box.length()));
             } catch (Throwable ignored) {}
             updateProgressForCurrent();
             uiHandler.postDelayed(this, CURSOR_TICK_MS);
@@ -878,11 +881,11 @@ public class MainActivity extends Activity {
         String clean = markup.displayText;
         lastHighlightStart = -1;
         lastHighlightEnd = -1;
+        if (!inputEditable) lockedTextSnapshot = clean;
         restoringSession = true;
         try {
             etInput.setText(clean);
             etInput.setSelection(clean.length());
-            if (!inputEditable) lockedTextSnapshot = clean;
         } finally {
             restoringSession = false;
         }
@@ -3963,7 +3966,7 @@ public class MainActivity extends Activity {
             @Override public void afterTextChanged(android.text.Editable s) {
                 boxTextVersion++;
                 // 锁定期间检测到改动 → 立刻回滚（双保险，防某些输入法绕过 setFocusable）
-                if (!inputEditable && !rollingBack && lockedTextSnapshot != null) {
+                if (!inputEditable && !rollingBack && !restoringSession && lockedTextSnapshot != null) {
                     if (!s.toString().equals(lockedTextSnapshot)) {
                         rollingBack = true;
                         try {
@@ -5555,7 +5558,7 @@ public class MainActivity extends Activity {
 							return;
 						}
 						final int total = pieces.size();
-						// 预计算每个 piece 在 synth 文本里的累计偏移 + 对应显示 offset
+						// 预计算每个 piece 在 synth 文本里的起始偏移 + 对应显示 offset
 						List<Integer> synthStarts = new ArrayList<Integer>(total);
 						int cursor = 0;
 						for (String piece : pieces) {
@@ -5999,11 +6002,16 @@ public class MainActivity extends Activity {
 
     /** 高亮当前朗读的段落，把它滚到输入框可见区域中间。 */
     private void highlightAndScrollChunk(Chunk chunk) {
-        final int start = chunk.startOffset;
-        final int end = start + chunk.text.length();
+        final int displayStart = chunk.startOffset;
+        final int displayEnd = displayStart + chunk.text.length();
         runOnUiThread(new Runnable() {
 				@Override public void run() {
 					try {
+						String box = etInput.getText().toString();
+						SpeechMarkup.Result boxMarkup = boxMarkupForBox(box);
+						final int start = toBoxIndex(box, boxMarkup, displayStart);
+						int end = toBoxIndex(box, boxMarkup, displayEnd);
+						if (end < start) end = start;
 						// 1. 选中文本（整段高亮 + 光标到末尾）
 						etInput.setSelection(start, end);
 						// 2. 滚到段首贴近顶部：scrollY = lineTop - 8dp

@@ -698,7 +698,7 @@ public class MainActivity extends Activity {
         String sn = getSelectedShortName();
         boolean laoxia = WorkshopVoices.shouldUseLaoxia(TtsRouteSettings.isLaoxia(this), sn);
         boolean workshop = WorkshopVoices.isWorkshopVoice(sn);
-        boolean textEmpty = showingLostPlaceholder || etInput.getText().toString().trim().isEmpty();
+        boolean textEmpty = showingLostPlaceholder || currentDisplayText().trim().isEmpty();
         return streamState.canStreamNow(laoxia, workshop, textEmpty,
             showingLostPlaceholder, loadedFromLibrary);
     }
@@ -707,7 +707,7 @@ public class MainActivity extends Activity {
     private boolean canTryPlayWithoutAudio() {
         if (streamState.audioState() != AudioState.NONE) return false;
         if (showingLostPlaceholder || loadedFromLibrary) return false;
-        return !etInput.getText().toString().trim().isEmpty();
+        return !currentDisplayText().trim().isEmpty();
     }
 
     /** 状态由 StreamingStateMachine 迁移后统一刷新按钮/禁用态。 */
@@ -876,6 +876,8 @@ public class MainActivity extends Activity {
         if (rawText == null || markup == null || !markup.hasMarkers()) return;
         annotatedSourceText = rawText;
         String clean = markup.displayText;
+        lastHighlightStart = -1;
+        lastHighlightEnd = -1;
         restoringSession = true;
         try {
             etInput.setText(clean);
@@ -907,10 +909,12 @@ public class MainActivity extends Activity {
                     ? rawAnn.substring(0, TextLimits.MAX_SESSION_CHARS) : rawAnn);
             // 会话里只存开头部分：全文另有 .ttsmap / mp3 标签保存，
             // 存进 SharedPreferences 只会让 XML 越来越大、启动变慢
-            final String textToStore = text.length() > TextLimits.MAX_SESSION_CHARS
-                ? text.substring(0, TextLimits.MAX_SESSION_CHARS)
-                : text;
-            final boolean truncated = text.length() > TextLimits.MAX_SESSION_CHARS;
+            final String textToStore = rawToStore != null
+                ? SpeechMarkup.parse(rawToStore).displayText
+                : (text.length() > TextLimits.MAX_SESSION_CHARS
+                    ? text.substring(0, TextLimits.MAX_SESSION_CHARS) : text);
+            final boolean truncated = text.length() > TextLimits.MAX_SESSION_CHARS
+                || (rawAnn != null && rawAnn.length() > TextLimits.MAX_SESSION_CHARS);
             final int rate = ratePercent;
             final int volume = volumePercent;
             final String voice = getSelectedShortName();
@@ -990,7 +994,7 @@ public class MainActivity extends Activity {
             // 若当前会话文本还在，就用它当快照，保持相等判断可用。
             if (text != null && text.length() > 0
                 && importHash != null && importHash.equals(textHash(rawForSession))) {
-                importedTextSnapshot = text;
+                importedTextSnapshot = rawForSession;
             } else {
                 importedTextSnapshot = null;
             }
@@ -3789,9 +3793,10 @@ public class MainActivity extends Activity {
         // 这样老用户新版本也能用「改回来还认得」的逻辑
         migrateLegacyImportRecord();
 
-        tvCount.setText(SpeechMarkup.parse(etInput.getText().toString()).displayText.length() + " 字");
+        int displayLen = SpeechMarkup.parse(etInput.getText().toString()).displayText.length();
+        tvCount.setText(displayLen + " 字");
         if (restored) {
-            tvStatus.setText("已恢复上次内容（" + etInput.getText().length() + " 字）");
+            tvStatus.setText("已恢复上次内容（" + displayLen + " 字）");
         } else {
             tvStatus.setText("就绪 —— 选音色、输文本，然后点「生成语音」");
         }
@@ -5300,7 +5305,7 @@ public class MainActivity extends Activity {
         currentAction = StopReason.PREVIEW;
         userStopped = false;
         final String shortName = getSelectedShortName();
-        String rawInput = etInput.getText().toString().trim();
+        String rawInput = currentSourceText().trim();
         SpeechMarkup.Result pm = SpeechMarkup.parse(rawInput);
         String synthText;
         if (pm.displayText.length() < 6) {
@@ -6178,11 +6183,15 @@ public class MainActivity extends Activity {
             "用原文",
             new Runnable() {
                 @Override public void run() {
-                    annotatedSourceText = null;
+                    SpeechMarkup.Result restoredMarkup = SpeechMarkup.parse(sourceText);
+                    annotatedSourceText = restoredMarkup.hasMarkers() ? sourceText : null;
                     restoringSession = true;
-                    etInput.setText(sourceText);
-                    restoringSession = false;
-                    tvCount.setText(SpeechMarkup.parse(sourceText).displayText.length() + " 字");
+                    try {
+                        etInput.setText(restoredMarkup.displayText);
+                    } finally {
+                        restoringSession = false;
+                    }
+                    tvCount.setText(restoredMarkup.displayText.length() + " 字");
                     tvStatus.setText("文本已恢复为音频原文 ✓");
                     startPlaybackNow();
                 }
@@ -7950,7 +7959,7 @@ public class MainActivity extends Activity {
 								}
 								// 每读一批让 UI 喘口气，避免长时间占着 IO
 								if (lineCount % 2000 == 0) {
-									final int curLen = sb.length();
+									final int curLen = SpeechMarkup.parse(sb.toString()).displayText.length();
 									runOnUiThread(new Runnable() {
 										@Override public void run() {
 											tvStatus.setText("导入中… " + TextLimits.fmt(curLen) + " 字");
@@ -7983,7 +7992,8 @@ public class MainActivity extends Activity {
 							final String importedName = rawName;
 
 							final String text = sb.toString().trim();
-							log("INFO", "导入 txt 成功, " + text.length() + " 字 from " + uri);
+							final int displayChars = SpeechMarkup.parse(text).displayText.length();
+							log("INFO", "导入 txt 成功, " + displayChars + " 字 from " + uri);
 							runOnUiThread(new Runnable() {
 									@Override public void run() {
 										// 重新导入文本：脱离「加工导入 MP3」状态，点生成走 Edge TTS 合成
@@ -8000,8 +8010,8 @@ public class MainActivity extends Activity {
 										//   没锁定时封面是用户自己的，保持不动
 										onNewDocumentImported(importedName, text);
 										// 顺带告诉用户这段文本听起来有多长，心里有数
-										final int estMin = TextLimits.estimateAudioMinutes(text.length());
-										tvStatus.setText("已导入  " + TextLimits.fmt(text.length()) + " 字"
+										final int estMin = TextLimits.estimateAudioMinutes(displayChars);
+										tvStatus.setText("已导入  " + TextLimits.fmt(displayChars) + " 字"
 											+ "（约 " + TextLimits.fmtMinutes(estMin) + " 音频）"
 											+ (importedName != null ? "  源文件：" + importedName + ".txt" : ""));
 									}

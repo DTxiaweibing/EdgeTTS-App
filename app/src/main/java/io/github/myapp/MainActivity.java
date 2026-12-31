@@ -773,6 +773,12 @@ public class MainActivity extends Activity {
     private String importedFileName;
     /** 导入时的原始文本快照：文本被改动后，下载就该改用时间戳命名。 */
     private String importedTextSnapshot = null;
+    /**
+     * 生成成功时的带标记原文（raw）。此时输入框里显示的是干净 display。
+     * 输入框内容与 {@code SpeechMarkup.parse(annotatedSourceText).displayText}
+     * 一致时才有效；用户手动编辑后置 null。
+     */
+    private volatile String annotatedSourceText = null;
     // ======================= 日志 =======================
     private final StringBuilder logBuffer = new StringBuilder();
     private final SimpleDateFormat logTimeFmt =
@@ -811,6 +817,38 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** 当前带标记原文：输入框为干净 display 且标注未失效时返回 raw，否则返回输入框内容。 */
+    private String currentSourceText() {
+        String box = (etInput == null || etInput.getText() == null)
+            ? "" : etInput.getText().toString();
+        String ann = annotatedSourceText;
+        if (ann != null && SpeechMarkup.parse(ann).displayText.equals(box)) return ann;
+        if (ann != null) annotatedSourceText = null;
+        return box;
+    }
+
+    /** 干净显示文本：带标记原文解析后的 display（只在需要干净显示处用）。 */
+    private String currentDisplayText() {
+        return SpeechMarkup.parse(currentSourceText()).displayText;
+    }
+
+    /** 生成成功后：输入框从 raw 切到干净 display，并把 raw 记为待持久化原文。须在 UI 线程调用。 */
+    private void commitDisplayAfterSuccess(String rawText, SpeechMarkup.Result markup) {
+        if (rawText == null || markup == null || !markup.hasMarkers()) return;
+        annotatedSourceText = rawText;
+        String clean = markup.displayText;
+        restoringSession = true;
+        try {
+            etInput.setText(clean);
+            etInput.setSelection(clean.length());
+            if (!inputEditable) lockedTextSnapshot = clean;
+        } finally {
+            restoringSession = false;
+        }
+        tvCount.setText(clean.length() + " 字");
+        saveSession();
+    }
+
     /**
      * 保存当前会话状态（文本 / 语速 / 音色 / 生成段数 / 下载记录）。
      *
@@ -821,8 +859,13 @@ public class MainActivity extends Activity {
     private void saveSession() {
         try {
             // 在调用线程（主线程）取快照，避免子线程访问 UI
+            final String rawSource = currentSourceText();
             final String text = showingLostPlaceholder ? "" : etInput.getText().toString();
-            final String textHashVal = textHash(text);
+            final String textHashVal = textHash(rawSource);
+            final String rawAnn = annotatedSourceText;
+            final String rawToStore = rawAnn == null ? null
+                : (rawAnn.length() > TextLimits.MAX_SESSION_CHARS
+                    ? rawAnn.substring(0, TextLimits.MAX_SESSION_CHARS) : rawAnn);
             // 会话里只存开头部分：全文另有 .ttsmap / mp3 标签保存，
             // 存进 SharedPreferences 只会让 XML 越来越大、启动变慢
             final String textToStore = text.length() > TextLimits.MAX_SESSION_CHARS
@@ -843,6 +886,8 @@ public class MainActivity extends Activity {
                             PREFS_SESSION, MODE_PRIVATE).edit();
                         e.putString(K_TEXT, textToStore);
                         e.putString(K_TEXT_HASH, textHashVal);
+                        if (rawToStore != null) e.putString(K_SOURCE_RAW, rawToStore);
+                        else e.remove(K_SOURCE_RAW);
                         e.putInt(K_RATE, rate);
                         e.putInt(K_VOLUME, volume);
                         e.putString(K_VOICE, voice);
@@ -876,6 +921,9 @@ public class MainActivity extends Activity {
             int volume = sp.getInt(K_VOLUME, 100);
             String voice = sp.getString(K_VOICE, null);
             String savedHash = sp.getString(K_TEXT_HASH, null);
+            String savedRaw = sp.getString(K_SOURCE_RAW, null);
+            final String rawForSession = (savedRaw != null && text != null
+                && SpeechMarkup.parse(savedRaw).displayText.equals(text)) ? savedRaw : text;
 
             // 语速
             int p = (rate + 60) / 2;
@@ -902,7 +950,7 @@ public class MainActivity extends Activity {
             // 快照全文不强求恢复：命名只需要「导入名 + 文本指纹」。
             // 若当前会话文本还在，就用它当快照，保持相等判断可用。
             if (text != null && text.length() > 0
-                && importHash != null && importHash.equals(textHash(text))) {
+                && importHash != null && importHash.equals(textHash(rawForSession))) {
                 importedTextSnapshot = text;
             } else {
                 importedTextSnapshot = null;
@@ -914,10 +962,11 @@ public class MainActivity extends Activity {
 
             // 文本
             if (text != null && text.length() > 0) {
+                annotatedSourceText = (rawForSession != null && !rawForSession.equals(text)) ? savedRaw : null;
                 restoringSession = true;
                 etInput.setText(text);
                 restoringSession = false;
-                sessionTextHash = savedHash != null ? savedHash : textHash(text);
+                sessionTextHash = savedHash != null ? savedHash : textHash(rawForSession);
                 return true;
             }
         } catch (Throwable t) {
@@ -1125,7 +1174,7 @@ public class MainActivity extends Activity {
      */
     public String currentImportedTitle() {
         try {
-            String t = (etInput == null) ? "" : etInput.getText().toString();
+            String t = currentSourceText();
             String hit = lookupImportTitle(t == null ? "" : t);
             if (hit != null && hit.length() > 0) return hit;
         } catch (Throwable ignored) {}
@@ -2729,6 +2778,7 @@ public class MainActivity extends Activity {
         }
 
         allowProgrammaticEdit = true;
+        annotatedSourceText = null;
         restoringSession = true;
         etInput.setText(ss);
         restoringSession = false;
@@ -2911,10 +2961,11 @@ public class MainActivity extends Activity {
             }
             if (t != null && t.length() > 0) {
                 clearTextLostPlaceholder();
+                annotatedSourceText = null;
                 restoringSession = true;
                 etInput.setText(t);
                 restoringSession = false;
-                tvCount.setText(t.length() + " 字");
+                tvCount.setText(SpeechMarkup.parse(t).displayText.length() + " 字");
                 audioSourceText = t;
                 hasExactWordMap = ok;
                 // 歌词填进当前播放分段，保证朗读高亮能对得上
@@ -3526,15 +3577,17 @@ public class MainActivity extends Activity {
                         @Override public void run() {
                             clearTextLostPlaceholder();
                             if (importedHasLyrics) {
+                                annotatedSourceText = null;
                                 restoringSession = true;
                                 etInput.setText(importedLyrics);
                                 restoringSession = false;
-                                tvCount.setText(importedLyrics.length() + " 字");
+                                tvCount.setText(SpeechMarkup.parse(importedLyrics).displayText.length() + " 字");
                                 audioSourceText = importedLyrics;
                                 adoptDocumentIdentity(sourcePath, importedLyrics);
                             } else {
                                 // 本地没有歌词：清空文本框并显示「从网上下载」占位提示，
                                 // 点一下即可用音频指纹到云端拉回歌词（恢复以前的行为）
+                                annotatedSourceText = null;
                                 restoringSession = true;
                                 etInput.setText("");
                                 restoringSession = false;
@@ -3678,6 +3731,7 @@ public class MainActivity extends Activity {
         // 先恢复上次会话（必须在 setupVoiceSpinner 之前，否则音色恢复会被默认值覆盖）
         boolean restored = restoreSession();
         if (!restored) {
+            annotatedSourceText = null;
             etInput.setText("在下方输入文字，或点「导入 txt」打开本地文件。\n\n"
                             + "Edge TTS 会自动按标点和字数分段：每段最多 "
                             + MAX_CHUNK_SIZE + " 字，老夏语音工坊线路每段最多 "
@@ -3696,7 +3750,7 @@ public class MainActivity extends Activity {
         // 这样老用户新版本也能用「改回来还认得」的逻辑
         migrateLegacyImportRecord();
 
-        tvCount.setText(etInput.getText().length() + " 字");
+        tvCount.setText(SpeechMarkup.parse(etInput.getText().toString()).displayText.length() + " 字");
         if (restored) {
             tvStatus.setText("已恢复上次内容（" + etInput.getText().length() + " 字）");
         } else {
@@ -3878,7 +3932,13 @@ public class MainActivity extends Activity {
                         return;
                     }
                 }
-                tvCount.setText((s == null ? 0 : s.length()) + " 字");
+                String text = s == null ? "" : s.toString();
+                String ann = annotatedSourceText;
+                if (!restoringSession && ann != null
+                        && !SpeechMarkup.parse(ann).displayText.equals(text)) {
+                    annotatedSourceText = null; // 用户手动编辑后旧标注失效
+                }
+                tvCount.setText(SpeechMarkup.parse(text).displayText.length() + " 字");
             }
         });
     }
@@ -3907,6 +3967,8 @@ public class MainActivity extends Activity {
      * 全文可能几十万字，存进去会让 XML 膨胀到几 MB。
      */
     private static final String K_IMPORT_HASH = "session_import_hash";
+    /** 生成成功时的带标记原文（仅存开头），用于重启后还原 raw→display 配对。 */
+    private static final String K_SOURCE_RAW = "session_source_raw";
 
     /**
      * 导入标题映射表：「文本指纹 → 标题」。
@@ -6075,10 +6137,11 @@ public class MainActivity extends Activity {
             "用原文",
             new Runnable() {
                 @Override public void run() {
+                    annotatedSourceText = null;
                     restoringSession = true;
                     etInput.setText(sourceText);
                     restoringSession = false;
-                    tvCount.setText(sourceText.length() + " 字");
+                    tvCount.setText(SpeechMarkup.parse(sourceText).displayText.length() + " 字");
                     tvStatus.setText("文本已恢复为音频原文 ✓");
                     startPlaybackNow();
                 }
@@ -7409,6 +7472,7 @@ public class MainActivity extends Activity {
         clearImportedAudioState();
         // 歌词属于导入的 MP3，一并清空（含云端恢复出来的歌词 / 占位提示）
         clearTextLostPlaceholder();
+        annotatedSourceText = null;
         restoringSession = true;
         etInput.setText("");
         restoringSession = false;
@@ -7449,6 +7513,7 @@ public class MainActivity extends Activity {
             getSharedPreferences(PREFS_SESSION, MODE_PRIVATE).edit()
                 .remove(K_IMPORT_NAME)
                 .remove(K_IMPORT_HASH)
+                .remove(K_SOURCE_RAW)
                 .apply();
         } catch (Throwable ignored) {}
         // 文本指纹映射表里也可能记着这份 MP3 的名字，生成时会撞上同名旧文件，一并移除
@@ -7821,7 +7886,7 @@ public class MainActivity extends Activity {
 								lineCount++;
 								// 边读边检查长度：不能等读完再判断，
 								// 超大文件会在读的过程中就把内存吃光
-								if (sb.length() > TextLimits.MAX_IMPORT_CHARS) {
+								if (SpeechMarkup.parse(sb.toString()).displayText.length() > TextLimits.MAX_IMPORT_CHARS) {
 									tooLong = true;
 									break;
 								}
@@ -7838,8 +7903,9 @@ public class MainActivity extends Activity {
 							br.close(); is.close();
 
 							if (tooLong) {
-								final String msg = TextLimits.overLimitMessage(sb.length());
-								log("WARN", "导入的文本超过上限：" + sb.length() + " 字");
+								final int displayLen = SpeechMarkup.parse(sb.toString()).displayText.length();
+								final String msg = TextLimits.overLimitMessage(displayLen);
+								log("WARN", "导入的文本超过上限：" + displayLen + " 字");
 								runOnUiThread(new Runnable() {
 									@Override public void run() {
 										tvStatus.setText("文本太长，已取消导入");
@@ -7867,6 +7933,7 @@ public class MainActivity extends Activity {
 										// 登记进「文本指纹 → 标题」映射表，只增不删
 										rememberImport(importedName, text);
 										clearTextLostPlaceholder();
+										annotatedSourceText = null;
 										restoringSession = true;
 										etInput.setText(text);
 										restoringSession = false;

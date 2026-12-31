@@ -234,6 +234,11 @@ public class MainActivity extends Activity {
     private String streamingSourceText = null;
     /** 流式起播时的标记解析结果（display/synth/坐标映射），成功后清输入框用。 */
     private volatile SpeechMarkup.Result streamingMarkup = null;
+    /** Bumped by setupTextWatcher on every box edit; lets tick reuse parsed box markup. */
+    private volatile int boxTextVersion = 0;
+    private int boxMarkupVersion = -1;
+    private int boxMarkupLength = -1;
+    private SpeechMarkup.Result boxMarkupCached = null;
     /** 流式后处理 worker 与 UI 线程（停止回退）互斥用的锁，只包短临界区，不包 ffmpeg。 */
     private final Object streamPostLock = new Object();
 
@@ -326,15 +331,16 @@ public class MainActivity extends Activity {
                 }
                 try {
                     // 1. 用当前播放时间找对应的词，拿到精确字符位置
+                    String box = etInput.getText().toString();
+                    SpeechMarkup.Result boxMarkup = boxMarkupForBox(box);
                     int charPos = findCharPosByTime(pos);
                     // 兜底：找不到就用时间比例（按干净 display 长度算，输入框可能是 raw）
                     if (charPos < 0 && effectiveDur > 0) {
-                        int displayLen = SpeechMarkup.parse(
-                            etInput.getText().toString()).displayText.length();
+                        int displayLen = boxMarkup.displayText.length();
                         charPos = (int) (displayLen * ((float) pos / effectiveDur));
                     }
                     // 流式期间输入框可能仍是带标记 raw，把 display 坐标换算到输入框坐标
-                    if (charPos >= 0) charPos = toBoxIndex(charPos);
+                    if (charPos >= 0) charPos = toBoxIndex(box, boxMarkup, charPos);
                     android.text.Layout layout = etInput.getLayout();
                     if (layout != null && charPos >= 0) {
                         // 2. 滚动：把当前词所在行滚到视口约 1/3 处
@@ -419,10 +425,20 @@ public class MainActivity extends Activity {
     }
 
     /** display 坐标 → 输入框当前文本坐标；输入框仍是带标记 raw 时换算，否则原样 clamp。 */
-    private int toBoxIndex(int displayIndex) {
-        if (etInput == null || etInput.getText() == null) return Math.max(0, displayIndex);
-        String box = etInput.getText().toString();
+    private SpeechMarkup.Result boxMarkupForBox(String box) {
+        int version = boxTextVersion;
+        int length = box == null ? 0 : box.length();
+        if (version == boxMarkupVersion && length == boxMarkupLength && boxMarkupCached != null) {
+            return boxMarkupCached;
+        }
         SpeechMarkup.Result parsed = SpeechMarkup.parse(box);
+        boxMarkupVersion = version;
+        boxMarkupLength = length;
+        boxMarkupCached = parsed;
+        return parsed;
+    }
+
+    private int toBoxIndex(String box, SpeechMarkup.Result parsed, int displayIndex) {
         if (!parsed.hasMarkers()) return Math.max(0, Math.min(displayIndex, box.length()));
         return Math.max(0, Math.min(parsed.rawIndexForDisplay(displayIndex), box.length()));
     }
@@ -3940,6 +3956,7 @@ public class MainActivity extends Activity {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
             @Override public void afterTextChanged(android.text.Editable s) {
+                boxTextVersion++;
                 // 锁定期间检测到改动 → 立刻回滚（双保险，防某些输入法绕过 setFocusable）
                 if (!inputEditable && !rollingBack && lockedTextSnapshot != null) {
                     if (!s.toString().equals(lockedTextSnapshot)) {

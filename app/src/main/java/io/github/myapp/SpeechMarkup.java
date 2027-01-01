@@ -7,7 +7,8 @@ import java.util.ArrayList;
  *
  * <p>语法：
  * <ul>
- *   <li>多音字：{@code 原字(同音字)}，圆括号半角/全角可混用；</li>
+ *   <li>多音字 / 拼音注音：{@code 原字(同音字)} 或 {@code 原字(拼音)}（标准汉语拼音音节，可带声调符号），
+ *       圆括号半角/全角可混用；</li>
  *   <li>停顿：{@code [停]} → 合成 {@code ，}，{@code [停停]} → 合成 {@code 。}，方括号半角/全角须同类配对；</li>
  *   <li>转义：{@code \} 后紧跟 {@code ( （ [ ［ \} 时，反斜杠被消耗，后一字符按字面量保留。</li>
  * </ul>
@@ -136,18 +137,15 @@ public final class SpeechMarkup {
                         appendMapped(c, c, i, i + 1);
                         i++;
                     }
-                } else if (isPolyphoneAt(i)) {
-                    int d = display.length();
-                    display.append(c);
-                    synth.append(raw.charAt(i + 2));
-                    rawStarts.add(i);
-                    rawEnds.add(i + 1);
-                    map.add(d);
-                    polyphoneCount++;
-                    i += 4;
                 } else {
-                    appendMapped(c, c, i, i + 1);
-                    i++;
+                    int annEnd = matchAnnotation(i);
+                    if (annEnd > 0) {
+                        appendAnnotation(i, annEnd);
+                        i = annEnd;
+                    } else {
+                        appendMapped(c, c, i, i + 1);
+                        i++;
+                    }
                 }
             }
         }
@@ -162,13 +160,43 @@ public final class SpeechMarkup {
                     polyphoneCount, pauseCount);
         }
 
-        /** 当前字符是 BMP 汉字且形如 原字(同音字)，括号半角/全角可混用。 */
-        private boolean isPolyphoneAt(int i) {
-            if (i + 3 >= n) return false;
-            return isHan(raw.charAt(i))
-                    && isOpenParen(raw.charAt(i + 1))
-                    && isHan(raw.charAt(i + 2))
-                    && isCloseParen(raw.charAt(i + 3));
+        /** 最长拼音音节约 6 字母，留余量防长串字母扫描。 */
+        private static final int PINYIN_MAX_LEN = 10;
+
+        /**
+         * 匹配 原字(同音字) 或 原字(拼音)，括号半角/全角可混用；成功返回注解结束后的下标，否则返回 -1。
+         */
+        private int matchAnnotation(int i) {
+            if (!isHan(raw.charAt(i)) || i + 1 >= n || !isOpenParen(raw.charAt(i + 1))) return -1;
+            if (i + 3 < n && isHan(raw.charAt(i + 2)) && isCloseParen(raw.charAt(i + 3))) return i + 4;
+            int start = i + 2;
+            int limit = Math.min(n, start + PINYIN_MAX_LEN);
+            int j = start;
+            while (j < limit && isLatinLetter(raw.charAt(j))) j++;
+            if (j == start || j >= n || !isCloseParen(raw.charAt(j))) return -1;
+            if (!PinyinSyllable.isValid(raw.substring(start, j))) return -1;
+            return j + 1;
+        }
+
+        /** 追加一条注音：显示保留原字，合成写入括号内同音字或拼音（拼音转小写），映射指向原字显示下标。 */
+        private void appendAnnotation(int i, int end) {
+            int d = display.length();
+            display.append(raw.charAt(i));
+            String content = raw.substring(i + 2, end - 1);
+            String synthPart = content.length() == 1 && isHan(content.charAt(0))
+                    ? content : content.toLowerCase(java.util.Locale.ROOT);
+            for (int k = 0; k < synthPart.length(); k++) {
+                synth.append(synthPart.charAt(k));
+                map.add(d);
+            }
+            rawStarts.add(i);
+            rawEnds.add(i + 1);
+            polyphoneCount++;
+        }
+
+        private static boolean isLatinLetter(char c) {
+            return Character.isLetter(c)
+                    && Character.UnicodeScript.of(c) == Character.UnicodeScript.LATIN;
         }
 
         /** 匹配 [停] / [停停]（方括号须同类配对）；成功追加合成标点并返回下一扫描下标，失败返回 -1。 */

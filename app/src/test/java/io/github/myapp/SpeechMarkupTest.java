@@ -66,6 +66,75 @@ public class SpeechMarkupTest {
         }
     }
 
+    @Test public void pinyinAnnotationReplacesInSynthAndHidesParenInDisplay() {
+        SpeechMarkup.Result r = SpeechMarkup.parse("重(chóng)庆");
+        assertEquals("重庆", r.displayText);
+        assertEquals("chóng庆", r.synthText);
+        assertArrayEquals(new int[]{0, 0, 0, 0, 0, 1}, r.synthToDisplay);
+        assertEquals(1, r.polyphoneCount);
+        assertTrue(r.hasMarkers());
+        assertEquals(0, r.rawIndexForDisplay(0));
+        assertEquals(8, r.rawIndexForDisplay(1));
+        assertEquals(9, r.rawIndexForDisplay(2));
+        assertEquals(0, r.displayIndexFor(0));
+        assertEquals(0, r.displayIndexFor(4));
+        assertEquals(1, r.displayIndexFor(5));
+        assertEquals(2, r.displayIndexFor(6));
+        assertEquals(1, r.displayEndFor(0, 5));
+        assertEquals(2, r.displayEndFor(0, 7));
+        assertEquals("chóng", r.synthPrefixForDisplay(1));
+    }
+
+    @Test public void pinyinWithoutToneIsNeutralAndUppercaseIsLowered() {
+        SpeechMarkup.Result a = SpeechMarkup.parse("重(chong)庆");
+        assertEquals("重庆", a.displayText);
+        assertEquals("chong庆", a.synthText);
+
+        SpeechMarkup.Result b = SpeechMarkup.parse("重（CHÓNG)庆");
+        assertEquals("重庆", b.displayText);
+        assertEquals("chóng庆", b.synthText);
+        assertEquals(1, b.polyphoneCount);
+    }
+
+    @Test public void consecutivePinyinAnnotationsMapSequentially() {
+        SpeechMarkup.Result r = SpeechMarkup.parse("长(zhǎng)大(dà)");
+        assertEquals("长大", r.displayText);
+        assertEquals("zhǎngdà", r.synthText);
+        assertArrayEquals(new int[]{0, 0, 0, 0, 0, 1, 1}, r.synthToDisplay);
+        assertEquals(2, r.polyphoneCount);
+        assertEquals(8, r.rawIndexForDisplay(1));
+        assertEquals(13, r.rawIndexForDisplay(2));
+    }
+
+    @Test public void pinyinMixedWithPause() {
+        SpeechMarkup.Result r = SpeechMarkup.parse("重(chóng)庆[停]很重要");
+        assertEquals("重庆很重要", r.displayText);
+        assertEquals("chóng庆，很重要", r.synthText);
+        assertArrayEquals(new int[]{0, 0, 0, 0, 0, 1, -1, 2, 3, 4}, r.synthToDisplay);
+        assertEquals(1, r.polyphoneCount);
+        assertEquals(1, r.pauseCount);
+    }
+
+    @Test public void nonStandardPinyinOrNumericToneKeptLiteral() {
+        String[] cases = {"好(abc)", "好(chong2)", "好(zhang3)", "好(haò)", "好(lv)",
+            "好(chóng", "好()", "A(chóng)", "好(chóng )"};
+        for (String s : cases) {
+            SpeechMarkup.Result r = SpeechMarkup.parse(s);
+            assertEquals(s, r.displayText);
+            assertEquals(s, r.synthText);
+            assertEquals(0, r.polyphoneCount);
+            assertFalse(r.hasMarkers());
+        }
+    }
+
+    @Test public void escapedPinyinAnnotationStaysLiteral() {
+        SpeechMarkup.Result r = SpeechMarkup.parse("重\\(chóng)");
+        assertEquals("重(chóng)", r.displayText);
+        assertEquals("重(chóng)", r.synthText);
+        assertEquals(0, r.polyphoneCount);
+        assertFalse(r.hasMarkers());
+    }
+
     @Test public void pausesBecomePunctuationInSynthAndVanishInDisplay() {
         SpeechMarkup.Result r = SpeechMarkup.parse("今天天气很好[停]我们出去玩[停停]好");
         assertEquals("今天天气很好我们出去玩好", r.displayText);

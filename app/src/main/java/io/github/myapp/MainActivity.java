@@ -5921,13 +5921,30 @@ public class MainActivity extends Activity {
         for (String p : pieces) {
             if (p.length() <= limit) {
                 finalPieces.add(p);
-            } else {
-                for (int i = 0; i < p.length(); i += limit) {
-                    finalPieces.add(p.substring(i, Math.min(p.length(), i + limit)));
-                }
+                continue;
+            }
+            int from = 0;
+            while (from < p.length()) {
+                int end = safeHardCut(p, from, Math.min(p.length(), from + limit));
+                finalPieces.add(p.substring(from, end));
+                from = end;
             }
         }
         return finalPieces;
+    }
+
+    /** 硬切超长段时避免从拼音/拉丁字母中间切开：切点落在字母串内部则回退到字母串开头。 */
+    private static int safeHardCut(String p, int from, int end) {
+        if (end >= p.length() || end <= from) return end;
+        if (!isLatinWordChar(p.charAt(end - 1)) || !isLatinWordChar(p.charAt(end))) return end;
+        int cut = end - 1;
+        while (cut > from && isLatinWordChar(p.charAt(cut - 1))) cut--;
+        return cut > from ? cut : end;
+    }
+
+    private static boolean isLatinWordChar(char c) {
+        return Character.isLetter(c)
+                && Character.UnicodeScript.of(c) == Character.UnicodeScript.LATIN;
     }
 
     /**

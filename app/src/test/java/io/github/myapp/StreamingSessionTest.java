@@ -37,6 +37,7 @@ public class StreamingSessionTest {
     }
 
     private static final String FULL = "第一句。第二句。";
+    private static final SpeechMarkup.Result MARKUP = SpeechMarkup.parse(FULL);
     private static final List<String> PIECES = Arrays.asList("第一句。", "第二句。");
 
     private static SegmentStreamFactory twoSegmentFactory(final EdgeStreamClient.Listener[] sink) {
@@ -66,7 +67,7 @@ public class StreamingSessionTest {
         Recorder rec = new Recorder();
         final EdgeStreamClient.Listener[] sink = new EdgeStreamClient.Listener[1];
         StreamingSession s = new StreamingSession(cache, "zh-CN", "zh-CN-XiaoxiaoNeural",
-            0, FULL, PIECES, 1000, twoSegmentFactory(sink), rec);
+            0, MARKUP, PIECES, 1000, twoSegmentFactory(sink), rec);
         s.start();
         try {
             assertTrue(rec.bridgeReady.await(2, TimeUnit.SECONDS));
@@ -114,7 +115,7 @@ public class StreamingSessionTest {
             }
         };
         StreamingSession s = new StreamingSession(cache, "zh-CN", "zh-CN-XiaoxiaoNeural",
-            0, FULL, PIECES, 1000, f, rec);
+            0, MARKUP, PIECES, 1000, f, rec);
         s.start();
         assertTrue(rec.failed.await(3, TimeUnit.SECONDS));
         assertNotNull(rec.failReason.get());
@@ -148,7 +149,7 @@ public class StreamingSessionTest {
             }
         };
         StreamingSession s = new StreamingSession(cache, "zh-CN", "zh-CN-XiaoxiaoNeural",
-            0, FULL, PIECES, 1000, f, rec);
+            0, MARKUP, PIECES, 1000, f, rec);
         s.start();
         try {
             assertTrue(inStart.await(3, TimeUnit.SECONDS));
@@ -170,7 +171,7 @@ public class StreamingSessionTest {
         File cache = tmp.newFolder("cache4");
         Recorder rec = new Recorder();
         StreamingSession s = new StreamingSession(cache, "zh-CN", "zh-CN-XiaoxiaoNeural",
-            0, FULL, PIECES, 1000, twoSegmentFactory(new EdgeStreamClient.Listener[1]), rec);
+            0, MARKUP, PIECES, 1000, twoSegmentFactory(new EdgeStreamClient.Listener[1]), rec);
         s.start();
         assertTrue(rec.allReceived.await(3, TimeUnit.SECONDS));
         File raw = s.rawFile();
@@ -200,7 +201,7 @@ public class StreamingSessionTest {
             }
         };
         StreamingSession s = new StreamingSession(cache, "zh-CN", "zh-CN-XiaoxiaoNeural",
-            0, FULL, PIECES, 1000, f, rec);
+            0, MARKUP, PIECES, 1000, f, rec);
         s.start();
         assertTrue(rec.failed.await(3, TimeUnit.SECONDS));
         assertTrue(rec.failReason.get().contains("未收到音频数据"));
@@ -208,5 +209,49 @@ public class StreamingSessionTest {
         assertEquals(AudioState.NONE, s.audioState());
         assertFalse(s.rawFile().exists());
         assertEquals(1, attempts.get());
+    }
+
+    @Test public void markedTextMapsBoundariesToDisplayAndSkipsPurePause() throws Exception {
+        File cache = tmp.newFolder("cache6");
+        Recorder rec = new Recorder();
+        SpeechMarkup.Result markup = SpeechMarkup.parse("重(崇)庆[停]很重要");
+        final List<String> pieces = Arrays.asList("崇庆，", "很重要");
+        SegmentStreamFactory f = new SegmentStreamFactory() {
+            @Override public SegmentStream create(String locale, String voiceName, String content,
+                                                  int ratePercent, int connectTimeoutMs,
+                                                  EdgeStreamClient.Listener listener) {
+                final boolean first = content.equals(pieces.get(0));
+                return new SegmentStream() {
+                    @Override public void start() {
+                        byte[] audio = first
+                            ? new byte[]{(byte) 0xFF, (byte) 0xF3, 1}
+                            : new byte[]{(byte) 0xFF, (byte) 0xF3, 2};
+                        listener.onAudio(audio, audio.length);
+                        if (first) {
+                            listener.onWordBoundary(0, 100, "崇庆");
+                            listener.onWordBoundary(100, 200, "，");
+                        } else {
+                            listener.onWordBoundary(0, 150, "很");
+                            listener.onWordBoundary(150, 300, "重要");
+                        }
+                    }
+                    @Override public void cancel() {}
+                };
+            }
+        };
+        StreamingSession s = new StreamingSession(cache, "zh-CN", "zh-CN-XiaoxiaoNeural",
+            0, markup, pieces, 1000, f, rec);
+        s.start();
+        try {
+            assertTrue(rec.allReceived.await(3, TimeUnit.SECONDS));
+            assertNull("unexpected fail: " + rec.failReason.get(), rec.failReason.get());
+            List<long[]> b = s.wordBoundariesSnapshot();
+            assertEquals(3, b.size());
+            assertArrayEquals(new long[]{0, 100, 0}, b.get(0));
+            assertArrayEquals(new long[]{200, 350, 2}, b.get(1));
+            assertArrayEquals(new long[]{350, 500, 3}, b.get(2));
+        } finally {
+            s.cancel();
+        }
     }
 }

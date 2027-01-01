@@ -166,13 +166,21 @@ public class MainActivity extends Activity {
         File audioFile;
         String text;
         int startOffset;  // 在 etInput 完整文本里的起始字符位置
+        /** 送合成文本片段（含多音字替换/停顿标点），未用标记时为 null。 */
+        String synthText;
+        /** 本段 synthText 在全文 synthText 里的起始下标。 */
+        int synthStart;
         /** WordBoundary 列表：每个 [startMs, endMs]，毫秒单位，段内绝对时间 */
         List<long[]> wordBoundaries = new ArrayList<long[]>();
         /** 与 wordBoundaries 一一对应的词文本 */
         List<String> wordTexts = new ArrayList<String>();
         /** true = 老夏线路无逐词时间戳，wordBoundaries 需在合并时按音频时长估算 */
         boolean estimatedTiming = false;
-        Chunk(File a, String t, int offset) { audioFile = a; text = t; startOffset = offset; }
+        Chunk(File a, String t, int offset) { this(a, t, offset, null, 0); }
+        Chunk(File a, String t, int offset, String synthText, int synthStart) {
+            audioFile = a; text = t; startOffset = offset;
+            this.synthText = synthText; this.synthStart = synthStart;
+        }
     }
 
     /** 当前"停止"的原因 —— 用来区分停止合成/停止朗读/停止试听 */
@@ -224,6 +232,13 @@ public class MainActivity extends Activity {
     private volatile boolean playingStreamingSource = false;
     /** 流式起播时的全文快照，后处理/回退登记 audioSourceText 用。 */
     private String streamingSourceText = null;
+    /** 流式起播时的标记解析结果（display/synth/坐标映射），成功后清输入框用。 */
+    private volatile SpeechMarkup.Result streamingMarkup = null;
+    /** Bumped by setupTextWatcher on every box edit; lets tick reuse parsed box markup. */
+    private volatile int boxTextVersion = 0;
+    private int boxMarkupVersion = -1;
+    private int boxMarkupLength = -1;
+    private SpeechMarkup.Result boxMarkupCached = null;
     /** 流式后处理 worker 与 UI 线程（停止回退）互斥用的锁，只包短临界区，不包 ffmpeg。 */
     private final Object streamPostLock = new Object();
 
@@ -316,11 +331,16 @@ public class MainActivity extends Activity {
                 }
                 try {
                     // 1. 用当前播放时间找对应的词，拿到精确字符位置
+                    String box = etInput.getText().toString();
+                    SpeechMarkup.Result boxMarkup = boxMarkupForBox(box);
                     int charPos = findCharPosByTime(pos);
-                    // 兜底：找不到就用时间比例
+                    // 兜底：找不到就用时间比例（按干净 display 长度算，输入框可能是 raw）
                     if (charPos < 0 && effectiveDur > 0) {
-                        charPos = (int) (etInput.getText().length() * ((float) pos / effectiveDur));
+                        int displayLen = boxMarkup.displayText.length();
+                        charPos = (int) (displayLen * ((float) pos / effectiveDur));
                     }
+                    // 流式期间输入框可能仍是带标记 raw，把 display 坐标换算到输入框坐标
+                    if (charPos >= 0) charPos = toBoxIndex(box, boxMarkup, charPos);
                     android.text.Layout layout = etInput.getLayout();
                     if (layout != null && charPos >= 0) {
                         // 2. 滚动：把当前词所在行滚到视口约 1/3 处
@@ -376,7 +396,10 @@ public class MainActivity extends Activity {
                 absPos = c.startOffset + (int) (c.text.length() * ratio);
             }
             try {
-                etInput.setSelection(Math.min(absPos, etInput.getText().length()));
+                String box = etInput.getText().toString();
+                SpeechMarkup.Result boxMarkup = boxMarkupForBox(box);
+                absPos = toBoxIndex(box, boxMarkup, absPos);
+                etInput.setSelection(Math.min(absPos, box.length()));
             } catch (Throwable ignored) {}
             updateProgressForCurrent();
             uiHandler.postDelayed(this, CURSOR_TICK_MS);
@@ -402,6 +425,25 @@ public class MainActivity extends Activity {
             else hi = mid - 1;
         }
         return (int) mergedWordBoundaries.get(ans)[2];
+    }
+
+    /** display 坐标 → 输入框当前文本坐标；输入框仍是带标记 raw 时换算，否则原样 clamp。 */
+    private SpeechMarkup.Result boxMarkupForBox(String box) {
+        int version = boxTextVersion;
+        int length = box == null ? 0 : box.length();
+        if (version == boxMarkupVersion && length == boxMarkupLength && boxMarkupCached != null) {
+            return boxMarkupCached;
+        }
+        SpeechMarkup.Result parsed = SpeechMarkup.parse(box);
+        boxMarkupVersion = version;
+        boxMarkupLength = length;
+        boxMarkupCached = parsed;
+        return parsed;
+    }
+
+    private int toBoxIndex(String box, SpeechMarkup.Result parsed, int displayIndex) {
+        if (!parsed.hasMarkers()) return Math.max(0, Math.min(displayIndex, box.length()));
+        return Math.max(0, Math.min(parsed.rawIndexForDisplay(displayIndex), box.length()));
     }
 
     /**
@@ -659,7 +701,7 @@ public class MainActivity extends Activity {
         String sn = getSelectedShortName();
         boolean laoxia = WorkshopVoices.shouldUseLaoxia(TtsRouteSettings.isLaoxia(this), sn);
         boolean workshop = WorkshopVoices.isWorkshopVoice(sn);
-        boolean textEmpty = showingLostPlaceholder || etInput.getText().toString().trim().isEmpty();
+        boolean textEmpty = showingLostPlaceholder || currentDisplayText().trim().isEmpty();
         return streamState.canStreamNow(laoxia, workshop, textEmpty,
             showingLostPlaceholder, loadedFromLibrary);
     }
@@ -668,7 +710,7 @@ public class MainActivity extends Activity {
     private boolean canTryPlayWithoutAudio() {
         if (streamState.audioState() != AudioState.NONE) return false;
         if (showingLostPlaceholder || loadedFromLibrary) return false;
-        return !etInput.getText().toString().trim().isEmpty();
+        return !currentDisplayText().trim().isEmpty();
     }
 
     /** 状态由 StreamingStateMachine 迁移后统一刷新按钮/禁用态。 */
@@ -773,6 +815,12 @@ public class MainActivity extends Activity {
     private String importedFileName;
     /** 导入时的原始文本快照：文本被改动后，下载就该改用时间戳命名。 */
     private String importedTextSnapshot = null;
+    /**
+     * 生成成功时的带标记原文（raw）。此时输入框里显示的是干净 display。
+     * 输入框内容与 {@code SpeechMarkup.parse(annotatedSourceText).displayText}
+     * 一致时才有效；用户手动编辑后置 null。
+     */
+    private volatile String annotatedSourceText = null;
     // ======================= 日志 =======================
     private final StringBuilder logBuffer = new StringBuilder();
     private final SimpleDateFormat logTimeFmt =
@@ -811,6 +859,40 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** 当前带标记原文：输入框为干净 display 且标注未失效时返回 raw，否则返回输入框内容。 */
+    private String currentSourceText() {
+        String box = (etInput == null || etInput.getText() == null)
+            ? "" : etInput.getText().toString();
+        String ann = annotatedSourceText;
+        if (ann != null && SpeechMarkup.parse(ann).displayText.equals(box)) return ann;
+        if (ann != null) annotatedSourceText = null;
+        return box;
+    }
+
+    /** 干净显示文本：带标记原文解析后的 display（只在需要干净显示处用）。 */
+    private String currentDisplayText() {
+        return SpeechMarkup.parse(currentSourceText()).displayText;
+    }
+
+    /** 生成成功后：输入框从 raw 切到干净 display，并把 raw 记为待持久化原文。须在 UI 线程调用。 */
+    private void commitDisplayAfterSuccess(String rawText, SpeechMarkup.Result markup) {
+        if (rawText == null || markup == null || !markup.hasMarkers()) return;
+        annotatedSourceText = rawText;
+        String clean = markup.displayText;
+        lastHighlightStart = -1;
+        lastHighlightEnd = -1;
+        if (!inputEditable) lockedTextSnapshot = clean;
+        restoringSession = true;
+        try {
+            etInput.setText(clean);
+            etInput.setSelection(clean.length());
+        } finally {
+            restoringSession = false;
+        }
+        tvCount.setText(clean.length() + " 字");
+        saveSession();
+    }
+
     /**
      * 保存当前会话状态（文本 / 语速 / 音色 / 生成段数 / 下载记录）。
      *
@@ -821,14 +903,21 @@ public class MainActivity extends Activity {
     private void saveSession() {
         try {
             // 在调用线程（主线程）取快照，避免子线程访问 UI
+            final String rawSource = currentSourceText();
             final String text = showingLostPlaceholder ? "" : etInput.getText().toString();
-            final String textHashVal = textHash(text);
+            final String textHashVal = textHash(rawSource);
+            final String rawAnn = annotatedSourceText;
+            final String rawToStore = rawAnn == null ? null
+                : (rawAnn.length() > TextLimits.MAX_SESSION_CHARS
+                    ? rawAnn.substring(0, TextLimits.MAX_SESSION_CHARS) : rawAnn);
             // 会话里只存开头部分：全文另有 .ttsmap / mp3 标签保存，
             // 存进 SharedPreferences 只会让 XML 越来越大、启动变慢
-            final String textToStore = text.length() > TextLimits.MAX_SESSION_CHARS
-                ? text.substring(0, TextLimits.MAX_SESSION_CHARS)
-                : text;
-            final boolean truncated = text.length() > TextLimits.MAX_SESSION_CHARS;
+            final String textToStore = rawToStore != null
+                ? SpeechMarkup.parse(rawToStore).displayText
+                : (text.length() > TextLimits.MAX_SESSION_CHARS
+                    ? text.substring(0, TextLimits.MAX_SESSION_CHARS) : text);
+            final boolean truncated = text.length() > TextLimits.MAX_SESSION_CHARS
+                || (rawAnn != null && rawAnn.length() > TextLimits.MAX_SESSION_CHARS);
             final int rate = ratePercent;
             final int volume = volumePercent;
             final String voice = getSelectedShortName();
@@ -843,6 +932,8 @@ public class MainActivity extends Activity {
                             PREFS_SESSION, MODE_PRIVATE).edit();
                         e.putString(K_TEXT, textToStore);
                         e.putString(K_TEXT_HASH, textHashVal);
+                        if (rawToStore != null) e.putString(K_SOURCE_RAW, rawToStore);
+                        else e.remove(K_SOURCE_RAW);
                         e.putInt(K_RATE, rate);
                         e.putInt(K_VOLUME, volume);
                         e.putString(K_VOICE, voice);
@@ -876,6 +967,9 @@ public class MainActivity extends Activity {
             int volume = sp.getInt(K_VOLUME, 100);
             String voice = sp.getString(K_VOICE, null);
             String savedHash = sp.getString(K_TEXT_HASH, null);
+            String savedRaw = sp.getString(K_SOURCE_RAW, null);
+            final String rawForSession = (savedRaw != null && text != null
+                && SpeechMarkup.parse(savedRaw).displayText.equals(text)) ? savedRaw : text;
 
             // 语速
             int p = (rate + 60) / 2;
@@ -902,8 +996,8 @@ public class MainActivity extends Activity {
             // 快照全文不强求恢复：命名只需要「导入名 + 文本指纹」。
             // 若当前会话文本还在，就用它当快照，保持相等判断可用。
             if (text != null && text.length() > 0
-                && importHash != null && importHash.equals(textHash(text))) {
-                importedTextSnapshot = text;
+                && importHash != null && importHash.equals(textHash(rawForSession))) {
+                importedTextSnapshot = rawForSession;
             } else {
                 importedTextSnapshot = null;
             }
@@ -914,10 +1008,11 @@ public class MainActivity extends Activity {
 
             // 文本
             if (text != null && text.length() > 0) {
+                annotatedSourceText = (rawForSession != null && !rawForSession.equals(text)) ? savedRaw : null;
                 restoringSession = true;
                 etInput.setText(text);
                 restoringSession = false;
-                sessionTextHash = savedHash != null ? savedHash : textHash(text);
+                sessionTextHash = savedHash != null ? savedHash : textHash(rawForSession);
                 return true;
             }
         } catch (Throwable t) {
@@ -1125,7 +1220,7 @@ public class MainActivity extends Activity {
      */
     public String currentImportedTitle() {
         try {
-            String t = (etInput == null) ? "" : etInput.getText().toString();
+            String t = currentSourceText();
             String hit = lookupImportTitle(t == null ? "" : t);
             if (hit != null && hit.length() > 0) return hit;
         } catch (Throwable ignored) {}
@@ -1417,7 +1512,7 @@ public class MainActivity extends Activity {
             sb.append("已经有一个同名文件，但内容不一样：\n");
             sb.append("  旧文件    ").append(name).append("\n");
             if (c.oldTextLen > 0) sb.append("  旧内容    ").append(c.oldTextLen).append(" 字\n");
-            sb.append("  当前内容  ").append(currentText.length()).append(" 字\n");
+            sb.append("  当前内容  ").append(SpeechMarkup.parse(currentText).displayText.length()).append(" 字\n");
             sb.append("\n要继续生成，必须先删除旧的那一份。");
         } else {
             sb.append("这段内容之前已经生成过了，只是文件名不同：\n");
@@ -2729,6 +2824,7 @@ public class MainActivity extends Activity {
         }
 
         allowProgrammaticEdit = true;
+        annotatedSourceText = null;
         restoringSession = true;
         etInput.setText(ss);
         restoringSession = false;
@@ -2911,10 +3007,11 @@ public class MainActivity extends Activity {
             }
             if (t != null && t.length() > 0) {
                 clearTextLostPlaceholder();
+                annotatedSourceText = null;
                 restoringSession = true;
                 etInput.setText(t);
                 restoringSession = false;
-                tvCount.setText(t.length() + " 字");
+                tvCount.setText(SpeechMarkup.parse(t).displayText.length() + " 字");
                 audioSourceText = t;
                 hasExactWordMap = ok;
                 // 歌词填进当前播放分段，保证朗读高亮能对得上
@@ -3146,8 +3243,8 @@ public class MainActivity extends Activity {
      *
      * @return 映射表文本；词表为空时返回 null
      */
-    private String buildWordMapText(int totalDurationMs, int textLen, String fullText) {
-        return WordMapText.build(totalDurationMs, textLen, fullText, mergedWordBoundaries);
+    private String buildWordMapText(int totalDurationMs, int textLen, String displayText, String rawSourceText) {
+        return WordMapText.build(totalDurationMs, textLen, displayText, mergedWordBoundaries, rawSourceText);
     }
 
     /**
@@ -3182,10 +3279,10 @@ public class MainActivity extends Activity {
      * 必须在 mp3 嵌入标签之后调用 —— 否则算出的 md5 和实际文件对不上，
      * 以后按指纹查云端永远查不到。
      */
-    private void uploadWordMapToCloud(final String mp3Path, final String mapText) {
+    private void uploadWordMapToCloud(final String mp3Path, final String mapText, final String displayText) {
         if (mp3Path == null || mapText == null) return;
-        final int fTextLen = etInput.getText().length();
-        final String fText = etInput.getText().toString();
+        final int fTextLen = displayText == null ? 0 : displayText.length();
+        final String fText = displayText == null ? "" : displayText;
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
@@ -3526,15 +3623,17 @@ public class MainActivity extends Activity {
                         @Override public void run() {
                             clearTextLostPlaceholder();
                             if (importedHasLyrics) {
+                                annotatedSourceText = null;
                                 restoringSession = true;
                                 etInput.setText(importedLyrics);
                                 restoringSession = false;
-                                tvCount.setText(importedLyrics.length() + " 字");
+                                tvCount.setText(SpeechMarkup.parse(importedLyrics).displayText.length() + " 字");
                                 audioSourceText = importedLyrics;
                                 adoptDocumentIdentity(sourcePath, importedLyrics);
                             } else {
                                 // 本地没有歌词：清空文本框并显示「从网上下载」占位提示，
                                 // 点一下即可用音频指纹到云端拉回歌词（恢复以前的行为）
+                                annotatedSourceText = null;
                                 restoringSession = true;
                                 etInput.setText("");
                                 restoringSession = false;
@@ -3678,6 +3777,7 @@ public class MainActivity extends Activity {
         // 先恢复上次会话（必须在 setupVoiceSpinner 之前，否则音色恢复会被默认值覆盖）
         boolean restored = restoreSession();
         if (!restored) {
+            annotatedSourceText = null;
             etInput.setText("在下方输入文字，或点「导入 txt」打开本地文件。\n\n"
                             + "Edge TTS 会自动按标点和字数分段：每段最多 "
                             + MAX_CHUNK_SIZE + " 字，老夏语音工坊线路每段最多 "
@@ -3696,9 +3796,10 @@ public class MainActivity extends Activity {
         // 这样老用户新版本也能用「改回来还认得」的逻辑
         migrateLegacyImportRecord();
 
-        tvCount.setText(etInput.getText().length() + " 字");
+        int displayLen = SpeechMarkup.parse(etInput.getText().toString()).displayText.length();
+        tvCount.setText(displayLen + " 字");
         if (restored) {
-            tvStatus.setText("已恢复上次内容（" + etInput.getText().length() + " 字）");
+            tvStatus.setText("已恢复上次内容（" + displayLen + " 字）");
         } else {
             tvStatus.setText("就绪 —— 选音色、输文本，然后点「生成语音」");
         }
@@ -3863,8 +3964,9 @@ public class MainActivity extends Activity {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
             @Override public void afterTextChanged(android.text.Editable s) {
+                boxTextVersion++;
                 // 锁定期间检测到改动 → 立刻回滚（双保险，防某些输入法绕过 setFocusable）
-                if (!inputEditable && !rollingBack && lockedTextSnapshot != null) {
+                if (!inputEditable && !rollingBack && !restoringSession && lockedTextSnapshot != null) {
                     if (!s.toString().equals(lockedTextSnapshot)) {
                         rollingBack = true;
                         try {
@@ -3878,7 +3980,13 @@ public class MainActivity extends Activity {
                         return;
                     }
                 }
-                tvCount.setText((s == null ? 0 : s.length()) + " 字");
+                String text = s == null ? "" : s.toString();
+                String ann = annotatedSourceText;
+                if (!restoringSession && ann != null
+                        && !SpeechMarkup.parse(ann).displayText.equals(text)) {
+                    annotatedSourceText = null; // 用户手动编辑后旧标注失效
+                }
+                tvCount.setText(SpeechMarkup.parse(text).displayText.length() + " 字");
             }
         });
     }
@@ -3907,6 +4015,8 @@ public class MainActivity extends Activity {
      * 全文可能几十万字，存进去会让 XML 膨胀到几 MB。
      */
     private static final String K_IMPORT_HASH = "session_import_hash";
+    /** 生成成功时的带标记原文（仅存开头），用于重启后还原 raw→display 配对。 */
+    private static final String K_SOURCE_RAW = "session_source_raw";
 
     /**
      * 导入标题映射表：「文本指纹 → 标题」。
@@ -5198,8 +5308,10 @@ public class MainActivity extends Activity {
         currentAction = StopReason.PREVIEW;
         userStopped = false;
         final String shortName = getSelectedShortName();
-        String text = etInput.getText().toString().trim();
-        if (text.length() < 6) {
+        String rawInput = currentSourceText().trim();
+        SpeechMarkup.Result pm = SpeechMarkup.parse(rawInput);
+        String synthText;
+        if (pm.displayText.length() < 6) {
             String sampleName = "这个音色";
             Object sel = spinnerVoice.getSelectedItem();
             if (sel != null) {
@@ -5207,10 +5319,12 @@ public class MainActivity extends Activity {
                 int dot = label.indexOf('·');
                 sampleName = (dot > 0 ? label.substring(0, dot) : label).trim();
             }
-            text = "你好，我是" + sampleName + "。这是一段试听。";
+            synthText = "你好，我是" + sampleName + "。这是一段试听。";
+        } else {
+            synthText = pm.synthPrefixForDisplay(Math.min(80, pm.displayText.length()));
+            if (synthText.isEmpty()) synthText = pm.displayText.substring(0, Math.min(80, pm.displayText.length()));
         }
-        if (text.length() > 80) text = text.substring(0, 80);
-        final String finalText = text;
+        final String finalText = synthText;
         final boolean workshopVoice = WorkshopVoices.isWorkshopVoice(shortName);
         final boolean useLaoxia = WorkshopVoices.shouldUseLaoxia(
             TtsRouteSettings.isLaoxia(this), shortName);
@@ -5337,20 +5451,18 @@ public class MainActivity extends Activity {
         }
         // 分支二：没有导入 MP3 → 走原来的 Edge TTS 合成
         // 占位提示不能被当成朗读内容
-        if (showingLostPlaceholder) {
-            showToast("请先输入或导入文本");
-            return;
-        }
-        final String text = etInput.getText().toString();
-        if (text.trim().isEmpty()) {
+        final String rawText = currentSourceText();
+        final SpeechMarkup.Result pre = SpeechMarkup.parse(rawText);
+        if (showingLostPlaceholder || pre.displayText.trim().isEmpty()) {
             showToast("请先输入或导入文本");
             return;
         }
 
         // 先看工作量：文字量大时明确告知预计时长和耗时，避免用户干等
-        final int minutes = TextLimits.estimateAudioMinutes(text.length());
-        if (TextLimits.needsWarning(text.length())) {
-            final String hint = "这段文本约 " + TextLimits.fmt(text.length()) + " 字，"
+        final int chars = pre.displayText.length();
+        final int minutes = TextLimits.estimateAudioMinutes(chars);
+        if (TextLimits.needsWarning(chars)) {
+            final String hint = "这段文本约 " + TextLimits.fmt(chars) + " 字，"
                 + "预计音频 " + TextLimits.fmtMinutes(minutes) + "，"
                 + "生成需要几分钟，请耐心等待。";
             log("INFO", "长文本提示：" + hint);
@@ -5360,8 +5472,8 @@ public class MainActivity extends Activity {
         // ===== 生成前冲突检查 =====
         // 规则：只要过去生成的产物里有「同名」或「同内容」，都必须先删旧的才能生成新的。
         // 这样永远不会出现两个同内容文件共用一条云端记录、或加载到旧内容的情况。
-        final String baseName = buildOutputBaseName(text);
-        final GenConflict conflict = findGenerationConflict(baseName, text);
+        final String baseName = buildOutputBaseName(rawText);
+        final GenConflict conflict = findGenerationConflict(baseName, rawText);
         if (conflict != null) {
             log("INFO", "生成前发现冲突（" + conflict.describe() + "）：" + conflict.mp3Path
                 + "，需要用户确认删除后才能继续");
@@ -5370,13 +5482,13 @@ public class MainActivity extends Activity {
                     tvStatus.setText("发现已有同名/同内容文件，需要先删除");
                 }
             });
-            showConflictDialogAndProceed(conflict, text, new Runnable() {
-                @Override public void run() { doSynthesize(text); }
+            showConflictDialogAndProceed(conflict, rawText, new Runnable() {
+                @Override public void run() { doSynthesize(rawText); }
             });
             return;
         }
 
-        doSynthesize(text);
+        doSynthesize(rawText);
     }
 
     /**
@@ -5385,6 +5497,8 @@ public class MainActivity extends Activity {
      * 确认后才调用这里。
      */
     private void doSynthesize(final String text) {
+        // 此时参数语义为带标记原文；解析一次，供分段/映射/提交共用
+        final SpeechMarkup.Result markup = SpeechMarkup.parse(text);
         // 走合成分支：不再是「加工导入的 MP3」，清掉导入状态
         clearImportedAudioState();
         try {
@@ -5433,7 +5547,7 @@ public class MainActivity extends Activity {
 						log("INFO", "音色：" + voice.getShortName() + " / " + voice.getLocale());
 
 						// 用带检查的版本：段数超限直接中止，不让它慢慢把内存和存储吃光
-						List<String> pieces = splitTextChecked(text, chunkSize);
+						List<String> pieces = splitTextChecked(markup.synthText, chunkSize);
 						if (pieces == null) {
 							runOnUiThread(new Runnable() {
 								@Override public void run() {
@@ -5444,15 +5558,17 @@ public class MainActivity extends Activity {
 							return;
 						}
 						final int total = pieces.size();
-						// 预计算每个 piece 在原文里的起始 offset
-						List<Integer> offsets = new ArrayList<Integer>(total);
+						// 预计算每个 piece 在 synth 文本里的起始偏移 + 对应显示 offset
+						List<Integer> synthStarts = new ArrayList<Integer>(total);
 						int cursor = 0;
 						for (String piece : pieces) {
-							int idx = text.indexOf(piece, cursor);
+							int idx = markup.synthText.indexOf(piece, cursor);
 							if (idx < 0) idx = cursor; // 兜底
-							offsets.add(idx);
+							synthStarts.add(idx);
 							cursor = idx + piece.length();
 						}
+						List<Integer> offsets = new ArrayList<Integer>(total);
+						for (int i = 0; i < total; i++) offsets.add(markup.displayIndexFor(synthStarts.get(i)));
 						runOnUiThread(new Runnable() {
 								@Override public void run() {
 									tvStatus.setText("已分成 ... 段，正在生成......");
@@ -5553,7 +5669,11 @@ public class MainActivity extends Activity {
 								return;
 							}
 
-							Chunk c = new Chunk(out, pieces.get(i), offsets.get(i));
+							int sStart = synthStarts.get(i);
+							String sPiece = pieces.get(i);
+							int dStart = offsets.get(i);
+							int dEnd = markup.displayEndFor(sStart, sStart + sPiece.length());
+							Chunk c = new Chunk(out, markup.displayText.substring(dStart, dEnd), dStart, sPiece, sStart);
 							if (segViaLaoxia) {
 								// 老夏线路没有 WordBoundary，合并时按真实时长估算时间轴
 								c.estimatedTiming = true;
@@ -5608,9 +5728,8 @@ public class MainActivity extends Activity {
 								// 重算全局 WordBoundary（时间累加 + 精确字符位置）
 								mergedWordBoundaries.clear();
 								int cumulativeMs = 0;
-								// 全文游标：记录当前搜到全文的哪个位置，保证词按顺序对位
-								int textCursor = 0;
-								String fullTextForMap = etInput.getText().toString();
+								final String displayText = markup.displayText;
+								MarkerBoundaryMapper boundaryMapper = new MarkerBoundaryMapper(markup);
 
 								for (Chunk c : chunks) {
 									// 用 MediaPlayer 读每段 mp3 的真实时长
@@ -5632,26 +5751,15 @@ public class MainActivity extends Activity {
 
 									// 老夏线路：无逐词时间戳，按字/词比重和真实音频时长估算
 									if (c.estimatedTiming) {
-										TtsTiming.estimate(c.text, chunkMs, c.wordTexts, c.wordBoundaries);
+										TtsTiming.estimate(c.synthText != null ? c.synthText : c.text, chunkMs, c.wordTexts, c.wordBoundaries);
 									}
 
 									if (c.wordBoundaries != null && !c.wordBoundaries.isEmpty()) {
 										for (int wi = 0; wi < c.wordBoundaries.size(); wi++) {
 											long[] wb = c.wordBoundaries.get(wi);
-											// 用词文本在全文里顺序查找，拿到精确字符位置
-											int charPos = textCursor;
-											if (c.wordTexts != null && wi < c.wordTexts.size()) {
-												String w = c.wordTexts.get(wi);
-												if (w != null && w.length() > 0) {
-													int found = fullTextForMap.indexOf(w, textCursor);
-													if (found >= 0) {
-														charPos = found;
-														textCursor = found + w.length();
-													} else {
-														charPos = textCursor;
-													}
-												}
-											}
+											String w = (c.wordTexts != null && wi < c.wordTexts.size()) ? c.wordTexts.get(wi) : "";
+											int charPos = boundaryMapper.mapWord(w);
+											if (charPos < 0) continue; // 纯停顿标点不产生高亮词条
 											mergedWordBoundaries.add(new long[]{
 												wb[0] + cumulativeMs + extraDelayMs,
 												wb[1] + cumulativeMs + extraDelayMs,
@@ -5667,7 +5775,7 @@ public class MainActivity extends Activity {
 								mergedTotalDurationMs = probedMs > 0 ? (int) probedMs : cumulativeMs + extraDelayMs;
 
 								// 兜底：如果词文本没对上（字符位置全是 0 或大量重复），改用时间比例均匀分配
-								int fullLen = fullTextForMap.length();
+								int fullLen = displayText.length();
 								boolean aligned = false;
 								if (!mergedWordBoundaries.isEmpty() && fullLen > 0) {
 									// 检查最后一个词的字符位置是否合理（接近全文末尾）
@@ -5716,6 +5824,7 @@ public class MainActivity extends Activity {
 										}
 										finishSynthesizeState(true);
 										updateUiState(false);
+										commitDisplayAfterSuccess(markup.rawText, markup);
 									}
 								});
 						} else {
@@ -5812,13 +5921,30 @@ public class MainActivity extends Activity {
         for (String p : pieces) {
             if (p.length() <= limit) {
                 finalPieces.add(p);
-            } else {
-                for (int i = 0; i < p.length(); i += limit) {
-                    finalPieces.add(p.substring(i, Math.min(p.length(), i + limit)));
-                }
+                continue;
+            }
+            int from = 0;
+            while (from < p.length()) {
+                int end = safeHardCut(p, from, Math.min(p.length(), from + limit));
+                finalPieces.add(p.substring(from, end));
+                from = end;
             }
         }
         return finalPieces;
+    }
+
+    /** 硬切超长段时避免从拼音/拉丁字母中间切开：切点落在字母串内部则回退到字母串开头。 */
+    private static int safeHardCut(String p, int from, int end) {
+        if (end >= p.length() || end <= from) return end;
+        if (!isLatinWordChar(p.charAt(end - 1)) || !isLatinWordChar(p.charAt(end))) return end;
+        int cut = end - 1;
+        while (cut > from && isLatinWordChar(p.charAt(cut - 1))) cut--;
+        return cut > from ? cut : end;
+    }
+
+    private static boolean isLatinWordChar(char c) {
+        return Character.isLetter(c)
+                && Character.UnicodeScript.of(c) == Character.UnicodeScript.LATIN;
     }
 
     /**
@@ -5893,11 +6019,16 @@ public class MainActivity extends Activity {
 
     /** 高亮当前朗读的段落，把它滚到输入框可见区域中间。 */
     private void highlightAndScrollChunk(Chunk chunk) {
-        final int start = chunk.startOffset;
-        final int end = start + chunk.text.length();
+        final int displayStart = chunk.startOffset;
+        final int displayEnd = displayStart + chunk.text.length();
         runOnUiThread(new Runnable() {
 				@Override public void run() {
 					try {
+						String box = etInput.getText().toString();
+						SpeechMarkup.Result boxMarkup = boxMarkupForBox(box);
+						final int start = toBoxIndex(box, boxMarkup, displayStart);
+						int end = toBoxIndex(box, boxMarkup, displayEnd);
+						if (end < start) end = start;
 						// 1. 选中文本（整段高亮 + 光标到末尾）
 						etInput.setSelection(start, end);
 						// 2. 滚到段首贴近顶部：scrollY = lineTop - 8dp
@@ -6050,7 +6181,7 @@ public class MainActivity extends Activity {
         }
 
         // 播放前校验：如果文本被改过，高亮会对不上，先提示用户
-        final String cur = etInput.getText().toString();
+        final String cur = currentSourceText();
         final String src = audioSourceText;
         if (src != null && !cur.equals(src)) {
             showTextChangedBeforePlayDialog(cur, src);
@@ -6062,10 +6193,12 @@ public class MainActivity extends Activity {
 
     /** 文本与音频不匹配时的确认框。 */
     private void showTextChangedBeforePlayDialog(final String currentText, final String sourceText) {
+        int curLen = SpeechMarkup.parse(currentText).displayText.length();
+        int srcLen = SpeechMarkup.parse(sourceText).displayText.length();
         showConfirmDialog(
             "文本已改动",
             "当前音频是按另外一份文本生成的，而你现在文本框里的内容和它不一致"
-            + "（当前 " + currentText.length() + " 字，音频原文 " + sourceText.length() + " 字）。\n\n"
+            + "（当前 " + curLen + " 字，音频原文 " + srcLen + " 字）。\n\n"
             + "继续播放的话，高亮位置会逐渐偏离实际朗读的内容。\n\n"
             + "建议选「用原文」把文本恢复成音频对应的原文，高亮才能准确。",
             "仍要播放",
@@ -6075,10 +6208,15 @@ public class MainActivity extends Activity {
             "用原文",
             new Runnable() {
                 @Override public void run() {
+                    SpeechMarkup.Result restoredMarkup = SpeechMarkup.parse(sourceText);
+                    annotatedSourceText = restoredMarkup.hasMarkers() ? sourceText : null;
                     restoringSession = true;
-                    etInput.setText(sourceText);
-                    restoringSession = false;
-                    tvCount.setText(sourceText.length() + " 字");
+                    try {
+                        etInput.setText(restoredMarkup.displayText);
+                    } finally {
+                        restoringSession = false;
+                    }
+                    tvCount.setText(restoredMarkup.displayText.length() + " 字");
                     tvStatus.setText("文本已恢复为音频原文 ✓");
                     startPlaybackNow();
                 }
@@ -6334,8 +6472,9 @@ public class MainActivity extends Activity {
     /** 无音频时点「播放」→ 微软直连流式起播（边收边播）。只在 UI 线程调用。 */
     private void startStreamingPlayback() {
         if (streamStarting) return;
-        final String text = etInput.getText().toString();
-        if (text.trim().isEmpty() || showingLostPlaceholder) {
+        final String raw = currentSourceText();
+        final SpeechMarkup.Result markup = SpeechMarkup.parse(raw);
+        if (markup.displayText.trim().isEmpty() || showingLostPlaceholder) {
             showToast("请先输入或导入文本");
             return;
         }
@@ -6344,13 +6483,14 @@ public class MainActivity extends Activity {
             cancelStreamingSessionIfAny();
             final String shortName = getSelectedShortName();
             final io.github.whitemagic2014.tts.bean.Voice voice = findVoiceByName(shortName);
-            List<String> pieces = splitTextChecked(text, MAX_CHUNK_SIZE);
+            List<String> pieces = splitTextChecked(markup.synthText, MAX_CHUNK_SIZE);
             if (pieces == null || pieces.isEmpty()) return;
             clearAudioModelForStreaming();
             userStopped = false;
             previewMode = false;
-            streamingSourceText = text;
-            audioSourceText = text;
+            streamingSourceText = raw;
+            streamingMarkup = markup;
+            audioSourceText = raw;
             streamState.markConnecting();
             setAudioState(AudioState.STREAMING);
             currentAction = StopReason.PLAYING;
@@ -6359,7 +6499,7 @@ public class MainActivity extends Activity {
             tvStatus.setText("流式加载中…");
             StreamUiListener lis = new StreamUiListener();
             StreamingSession session = new StreamingSession(getCacheDir(), voice.getLocale(),
-                voice.getName(), ratePercent, text, pieces, 20000,
+                voice.getName(), ratePercent, markup, pieces, 20000,
                 EdgeStreamClient.DEFAULT_FACTORY, lis);
             lis.bind(session);
             streamingSession = session;
@@ -6597,14 +6737,17 @@ public class MainActivity extends Activity {
             return;
         }
         synchronized (streamPostLock) {
+            final SpeechMarkup.Result markup = streamingMarkup;
+            final String rawText = streamingSourceText;
+            final String display = markup != null ? markup.displayText : rawText;
             mergedAudioFile = raw;
             List<long[]> copy = s.wordBoundariesSnapshot();
             mergedWordBoundaries.clear();
             for (long[] e : copy) mergedWordBoundaries.add(e);
             mergedTotalDurationMs = (int) s.estimator().completedMs();
             chunks.clear();
-            chunks.add(new Chunk(raw, streamingSourceText, 0));
-            audioSourceText = streamingSourceText;
+            chunks.add(new Chunk(raw, display, 0));
+            audioSourceText = rawText;
             hasExactWordMap = true;
             mixedAudioData = null;
             failedSegments.clear();
@@ -6756,6 +6899,9 @@ public class MainActivity extends Activity {
     private void postCompleteOnUi(final StreamingSession session, final File canonical,
                                   final List<long[]> boundaries) {
         if (streamState.streamState() != StreamState.COMPLETED) return;
+        final SpeechMarkup.Result markup = streamingMarkup;
+        final String raw = streamingSourceText;
+        final String display = markup != null ? markup.displayText : raw;
         synchronized (streamPostLock) {
             mergedWordBoundaries.clear();
             for (long[] e : boundaries) mergedWordBoundaries.add(e);
@@ -6763,11 +6909,12 @@ public class MainActivity extends Activity {
             mergedTotalDurationMs = probed > 0
                 ? (int) probed : (int) session.estimator().completedMs();
             chunks.clear();
-            chunks.add(new Chunk(canonical, streamingSourceText, 0));
-            audioSourceText = streamingSourceText;
+            chunks.add(new Chunk(canonical, display, 0));
+            audioSourceText = raw;
             hasExactWordMap = true;
             failedSegments.clear();
         }
+        if (markup != null) commitDisplayAfterSuccess(raw, markup); // 成功才清输入框
         boolean idle = playerState == PlayerState.IDLE;
         if (idle) {
             if (streamingSession == session) releaseStreamingSessionAfterComplete(session);
@@ -7080,7 +7227,10 @@ public class MainActivity extends Activity {
             showToastLong("导入的音频副本已被清理，请重新选择");
             return;
         }
-        final String lyrics = showingLostPlaceholder ? "" : etInput.getText().toString();
+        // 输入框里可能是带标记 raw：歌词/映射/标签一律用 display，raw 只作指纹。
+        final String rawLyrics = showingLostPlaceholder ? "" : currentSourceText();
+        final SpeechMarkup.Result lyricMarkup = SpeechMarkup.parse(rawLyrics);
+        final String lyrics = lyricMarkup.displayText;
         final boolean hasLyrics = lyrics != null && lyrics.trim().length() > 0;
         log("INFO", "★加工开始★ source=" + sourcePath
             + " 干净副本=" + cleanPath + "(" + clean.length() + "B)"
@@ -7102,7 +7252,7 @@ public class MainActivity extends Activity {
                     Mp3Tag.Tags origTags = loadedTags;
                     boolean bgmOn = BgmSettings.hasMusic(MainActivity.this);
                     boolean lyricsUnchanged = hasLyrics && origTags != null
-                        && importedOriginalText != null && lyrics.equals(importedOriginalText);
+                        && importedOriginalText != null && rawLyrics.equals(importedOriginalText);
                     boolean metaChanged = !sameAudioMeta(origTags, meta);
                     boolean lyricsChanged = hasLyrics
                         ? !lyricsUnchanged
@@ -7162,7 +7312,7 @@ public class MainActivity extends Activity {
                             }
                             if (mapText == null) {
                                 List<long[]> boundaries = LyricLines.buildProportionalBoundaries(lyrics, (int) duration);
-                                mapText = WordMapText.build((int) duration, lyrics.length(), lyrics, boundaries);
+                                mapText = WordMapText.build((int) duration, lyrics.length(), lyrics, boundaries, rawLyrics);
                                 if (meta.writeSylt) {
                                     syltFrame = SyltLyrics.buildFrame(lyrics, boundaries, (int) duration);
                                     lrcText = LrcLyrics.buildText(lyrics, boundaries, (int) duration);
@@ -7212,9 +7362,9 @@ public class MainActivity extends Activity {
                     if (rebuild) {
                         try { meta.save(MainActivity.this); } catch (Throwable ignored) {}
                         loadedUsltLyrics = hasLyrics ? lrcText : null;
-                        importedOriginalText = hasLyrics ? lyrics : null;
+                        importedOriginalText = hasLyrics ? rawLyrics : null;
                         importedExactMap = hasLyrics && newTags.mapData != null && newTags.mapData.length() > 0;
-                        audioSourceText = hasLyrics ? lyrics : "";
+                        audioSourceText = hasLyrics ? rawLyrics : "";
                         if (hasLyrics) {
                             try { loadWordMap(out.getAbsolutePath(), null); } catch (Throwable t) {
                                 log("WARN", "回读新歌词映射表失败：" + t.getMessage());
@@ -7233,6 +7383,7 @@ public class MainActivity extends Activity {
                         currentAction = StopReason.NONE;
                         updateUiState(false);
                         setInputEditable(true);
+                        commitDisplayAfterSuccess(rawLyrics, lyricMarkup);
                         tvStatus.setText("已另存 ✓  " + new File(savedPath).getName());
                         showToastLong("已另存新文件：" + savedPath);
                     }});
@@ -7405,10 +7556,11 @@ public class MainActivity extends Activity {
             stopAll();
         }
         final String oldBaseName = importedBaseName;
-        final String textNow = showingLostPlaceholder ? "" : etInput.getText().toString();
+        final String textNow = showingLostPlaceholder ? "" : currentSourceText();
         clearImportedAudioState();
         // 歌词属于导入的 MP3，一并清空（含云端恢复出来的歌词 / 占位提示）
         clearTextLostPlaceholder();
+        annotatedSourceText = null;
         restoringSession = true;
         etInput.setText("");
         restoringSession = false;
@@ -7449,6 +7601,7 @@ public class MainActivity extends Activity {
             getSharedPreferences(PREFS_SESSION, MODE_PRIVATE).edit()
                 .remove(K_IMPORT_NAME)
                 .remove(K_IMPORT_HASH)
+                .remove(K_SOURCE_RAW)
                 .apply();
         } catch (Throwable ignored) {}
         // 文本指纹映射表里也可能记着这份 MP3 的名字，生成时会撞上同名旧文件，一并移除
@@ -7495,8 +7648,11 @@ public class MainActivity extends Activity {
 
         // 命名规则统一走 buildOutputBaseName()：
         // 导入的文件且文本没改过 → 用原名；否则用时间戳。
-        final String currentText = etInput.getText().toString();
-        final String baseName = buildOutputBaseName(currentText);
+        // 同步/导出/歌词/云端一律使用干净 display 文本，raw 只作指纹与命名来源。
+        final String rawNow = currentSourceText();
+        final SpeechMarkup.Result saveMarkup = SpeechMarkup.parse(rawNow);
+        final String displayText = saveMarkup.displayText;
+        final String baseName = buildOutputBaseName(rawNow);
 
         workerThread = new Thread(new Runnable() {
 				@Override public void run() {
@@ -7544,7 +7700,7 @@ public class MainActivity extends Activity {
 						// 记录产物路径 + 配置签名，下次同样的配置可直接复用
 						// rememberOutput 里还会把导入名/快照立刻写盘，
 						// 避免「刚导出就退出」导致重启后忘了这是导入的文件
-						rememberOutput(fileAbs, etInput.getText().toString());
+						rememberOutput(fileAbs, rawNow);
 
 						// ===== 三处写入的顺序非常关键 =====
 						//
@@ -7557,8 +7713,9 @@ public class MainActivity extends Activity {
 						if (fileAbs != null && fileAbs.toLowerCase(Locale.US).endsWith(".mp3")) {
 							final String mapText = buildWordMapText(
 								mergedTotalDurationMs,
-								etInput.getText().length(),
-								etInput.getText().toString());
+								displayText.length(),
+								displayText,
+								rawNow);
 							if (mapText != null) {
 								// 1) 本地 .ttsmap（隐藏式）—— 已停用，不再写伴生文件
 								//    映射表已经内嵌进 mp3 标签，单文件自包含就够了。
@@ -7575,12 +7732,12 @@ public class MainActivity extends Activity {
 								AudioMeta meta = AudioMeta.load(MainActivity.this);
 								//    SYLT：华为音乐/系统播放器认这帧；「写入SYLT」关掉时传 null 不写
 								byte[] syltFrame = meta.writeSylt ? SyltLyrics.buildFrame(
-									etInput.getText().toString(), mergedWordBoundaries, mergedTotalDurationMs) : null;
+									displayText, mergedWordBoundaries, mergedTotalDurationMs) : null;
 								// 还要写一份 LRC 文本进 USLT：AIMP 等只认 USLT+LRC，只写 SYLT 不滚动
 								// USLT 里是带 [mm:ss.xx] 时间标签的 LRC，多数播放器会解析它并滚动，
 								// 所以它必须跟 SYLT 同一个开关走 —— 只关 SYLT 的话歌词照样会滚
 								String lrcText = meta.writeSylt ? LrcLyrics.buildText(
-									etInput.getText().toString(), mergedWordBoundaries, mergedTotalDurationMs) : null;
+									displayText, mergedWordBoundaries, mergedTotalDurationMs) : null;
 								if (meta.titleFromImport) {
 									// 标题是跟随导入文档自动带出的：
 									// 文档没换 → 保持；换文档 → 同步新名；
@@ -7610,7 +7767,7 @@ public class MainActivity extends Activity {
 									+ (meta.writePriv ? "" : "（按设置未含 PRIV 映射表）")
 									+ "：" + new File(fileAbs).getName());
 								// 3) 最后用「嵌入之后」的最终字节算 md5，上传云端
-								uploadWordMapToCloud(fileAbs, mapText);
+								uploadWordMapToCloud(fileAbs, mapText, displayText);
 							} else {
 								log("WARN", "映射表内容为空，跳过三处写入");
 							}
@@ -7821,13 +7978,13 @@ public class MainActivity extends Activity {
 								lineCount++;
 								// 边读边检查长度：不能等读完再判断，
 								// 超大文件会在读的过程中就把内存吃光
-								if (sb.length() > TextLimits.MAX_IMPORT_CHARS) {
+								if (SpeechMarkup.parse(sb.toString()).displayText.length() > TextLimits.MAX_IMPORT_CHARS) {
 									tooLong = true;
 									break;
 								}
 								// 每读一批让 UI 喘口气，避免长时间占着 IO
 								if (lineCount % 2000 == 0) {
-									final int curLen = sb.length();
+									final int curLen = SpeechMarkup.parse(sb.toString()).displayText.length();
 									runOnUiThread(new Runnable() {
 										@Override public void run() {
 											tvStatus.setText("导入中… " + TextLimits.fmt(curLen) + " 字");
@@ -7838,8 +7995,9 @@ public class MainActivity extends Activity {
 							br.close(); is.close();
 
 							if (tooLong) {
-								final String msg = TextLimits.overLimitMessage(sb.length());
-								log("WARN", "导入的文本超过上限：" + sb.length() + " 字");
+								final int displayLen = SpeechMarkup.parse(sb.toString()).displayText.length();
+								final String msg = TextLimits.overLimitMessage(displayLen);
+								log("WARN", "导入的文本超过上限：" + displayLen + " 字");
 								runOnUiThread(new Runnable() {
 									@Override public void run() {
 										tvStatus.setText("文本太长，已取消导入");
@@ -7859,7 +8017,8 @@ public class MainActivity extends Activity {
 							final String importedName = rawName;
 
 							final String text = sb.toString().trim();
-							log("INFO", "导入 txt 成功, " + text.length() + " 字 from " + uri);
+							final int displayChars = SpeechMarkup.parse(text).displayText.length();
+							log("INFO", "导入 txt 成功, " + displayChars + " 字 from " + uri);
 							runOnUiThread(new Runnable() {
 									@Override public void run() {
 										// 重新导入文本：脱离「加工导入 MP3」状态，点生成走 Edge TTS 合成
@@ -7867,6 +8026,7 @@ public class MainActivity extends Activity {
 										// 登记进「文本指纹 → 标题」映射表，只增不删
 										rememberImport(importedName, text);
 										clearTextLostPlaceholder();
+										annotatedSourceText = null;
 										restoringSession = true;
 										etInput.setText(text);
 										restoringSession = false;
@@ -7875,8 +8035,8 @@ public class MainActivity extends Activity {
 										//   没锁定时封面是用户自己的，保持不动
 										onNewDocumentImported(importedName, text);
 										// 顺带告诉用户这段文本听起来有多长，心里有数
-										final int estMin = TextLimits.estimateAudioMinutes(text.length());
-										tvStatus.setText("已导入  " + TextLimits.fmt(text.length()) + " 字"
+										final int estMin = TextLimits.estimateAudioMinutes(displayChars);
+										tvStatus.setText("已导入  " + TextLimits.fmt(displayChars) + " 字"
 											+ "（约 " + TextLimits.fmtMinutes(estMin) + " 音频）"
 											+ (importedName != null ? "  源文件：" + importedName + ".txt" : ""));
 									}
